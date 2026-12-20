@@ -213,6 +213,30 @@ test.each(["inbound","reply","subscribe"] as const)("delivery policy %s applies 
   expect(f.outputs.length).toBe(mode === "inbound" ? 0 : mode === "subscribe" ? 3 : 2);
 });
 
+test("a CLI turn queues a subscribed reply for the runtime without starting a sender", async () => {
+  await using temp = await mkdtempDisposable(join(tmpdir(), "photon-"));
+  const f = fixture(temp.path, { ...route, mode: "subscribe" });
+  const cli = f.open();
+  try {
+    await cli.process(delivery(1));
+    await cli.flush();
+    f.outputs.length = 0;
+    cli.ended({
+      kind: "turn", sessionId: "existing", runId: "other", caller: "plugin:windline-agent", ownerUserId: "owner",
+    } as AgentRunEndedEvent, false);
+    await Bun.sleep(0);
+    expect(f.outputs).toHaveLength(0);
+    expect(cli.store.pending("other")).toHaveLength(1);
+  } finally { await cli.close(); }
+  const runtime = f.open();
+  try {
+    await runtime.flush();
+    await runtime.flush();
+    expect(f.outputs).toHaveLength(1);
+    expect(f.outputs[0]?.content).toMatchObject({ type: "text", text: "secret" });
+  } finally { await runtime.close(); }
+});
+
 test("refuses ambiguous or privileged routes and keeps Unicode intact across chunks", () => {
   expect(() => routes({routes:[route,route]})).toThrow("Duplicate");
   expect(() => routes({routes:[{...route,userId:"root"}]})).toThrow("non-root");

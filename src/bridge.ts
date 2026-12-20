@@ -250,7 +250,7 @@ export class Bridge {
     }
   }
 
-  ended(event: AgentRunEndedEvent) {
+  ended(event: AgentRunEndedEvent, wakeWorker = true) {
     if (event.kind !== "turn") return;
     this.endedRuns.add(event.runId);
     if (this.endedRuns.size > 256) this.endedRuns.delete(this.endedRuns.values().next().value!);
@@ -262,7 +262,9 @@ export class Bridge {
           this.store.enqueue(event.runId, { ...b, address: { ...b.address, message: "" } });
       }
     }
-    this.wake();
+    // CLI turns only emit this hook in the CLI process. Queue subscribed
+    // replies there, but leave network delivery to the runtime.
+    if (wakeWorker) this.wake();
   }
 
   private track(task: Promise<void>) {

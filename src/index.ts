@@ -102,7 +102,7 @@ export function plugin(transport = (project: string, token: string, signal: Abor
     editableFields: TOOLS_EDITABLE_FIELDS,
     hooks: {
       "agent@1:RunEnded": { end({ envelope }) {
-        if (bridge && listening && envelope.emitter === agent()) bridge.ended(envelope.data as AgentRunEndedEvent);
+        if (bridge && envelope.emitter === agent()) bridge.ended(envelope.data as AgentRunEndedEvent, listening);
       } },
       "agent@1:ToolRun": { pre(envelope) {
         if (bridge && listening && envelope.emitter === agent()) bridge.tool(envelope.data as AgentToolRunEvent);
