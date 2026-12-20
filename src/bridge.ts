@@ -11,6 +11,18 @@ import { Store, type Binding, type Delivery } from "./store";
 
 type FilePart = Extract<MessagePart, { type: "file" }>;
 type Prompt = { interaction: AgentInteractionEvent; binding: Binding };
+type InteractionNotice = {
+  runId: string;
+  status: "sending" | "sent" | "failed" | "done";
+  attempts: number;
+  nextAt: number;
+  seq: number;
+  controller?: AbortController;
+};
+
+const MAX_INTERACTION_ATTEMPTS = 6;
+const INTERACTION_BASE_DELAY_MS = 2000;
+const INTERACTION_MAX_DELAY_MS = 30000;
 
 function target(rule: Route) {
   return rule.sessionId ? "session:" + rule.sessionId : "project:" + rule.projectId;
@@ -26,8 +38,10 @@ function problem(error: unknown) {
 export class Bridge {
   readonly store: Store;
   private proofs = new Map<string, SignedDelegation>();
-  private notified = new Map<string, string>();
+  private notified = new Map<string, InteractionNotice>();
   private prompts = new Map<string, Prompt>();
+  private endedRuns = new Set<string>();
+  private interactionSeq = 0;
   private listener?: Promise<void>;
   private timer?: ReturnType<typeof setInterval>;
   private worker?: Promise<void>;
@@ -117,7 +131,7 @@ export class Bridge {
       sessionId: b.session, runId: i.runId, operationRef: i.operationRef, ...auth,
       ...(approval ? { approved: op === "approve" } : op === "choose" ? { selectedOptionId: answer } : { text: answer }),
     });
-    this.prompts.delete(code);
+    this.resolveInteraction(code, i.runId);
     return true;
   }
 
@@ -150,6 +164,7 @@ export class Bridge {
       headers: { channel: "photon", platform: m.platform, sender: handle, senderId: m.sender,
         spaceId: m.space, messageId: m.message, receivedAt: timestamp },
     });
+    this.endedRuns.delete(result.runId);
     this.store.accept(idempotencyKey, binding, rule.mode === "inbound" ? undefined : result.runId);
   }
 
@@ -191,10 +206,55 @@ export class Bridge {
     }
   }
 
+  private clearInteraction(code: string) {
+    this.prompts.delete(code);
+    const existing = this.notified.get(code);
+    if (!existing) return;
+    existing.controller?.abort();
+    this.notified.delete(code);
+  }
+
+  private resolveInteraction(code: string, runId?: string) {
+    this.prompts.delete(code);
+    const existing = this.notified.get(code);
+    if (existing) {
+      existing.controller?.abort();
+      existing.controller = undefined;
+      existing.status = "done";
+      existing.seq = ++this.interactionSeq;
+    } else if (runId) {
+      this.notified.set(code, { runId, status: "done", attempts: 0, nextAt: 0, seq: ++this.interactionSeq });
+    }
+  }
+
+  private clearRun(runId: string) {
+    for (const [code, p] of this.prompts) if (p.interaction.runId === runId) this.prompts.delete(code);
+    for (const [code, n] of this.notified) {
+      if (n.runId !== runId) continue;
+      n.controller?.abort();
+      this.notified.delete(code);
+    }
+  }
+
+  private reconcileInteractions(runId: string, prompts: AgentInteractionEvent[], before: number) {
+    const now = Date.now();
+    const active = new Set(prompts
+      .filter(p => !(Date.parse(p.expiresAt) <= now))
+      .map(p => p.interactionId));
+    for (const [code, n] of this.notified) {
+      if (n.runId === runId && n.seq <= before && !active.has(code)) this.clearInteraction(code);
+    }
+    for (const [code, p] of this.prompts) {
+      const n = this.notified.get(code);
+      if (p.interaction.runId === runId && !active.has(code) && (!n || n.seq <= before)) this.prompts.delete(code);
+    }
+  }
+
   ended(event: AgentRunEndedEvent) {
     if (event.kind !== "turn") return;
-    for (const [code, p] of this.prompts) if (p.interaction.runId === event.runId) this.prompts.delete(code);
-    for (const [id, run] of this.notified) if (run === event.runId) this.notified.delete(id);
+    this.endedRuns.add(event.runId);
+    if (this.endedRuns.size > 256) this.endedRuns.delete(this.endedRuns.values().next().value!);
+    this.clearRun(event.runId);
     const plugin = "plugin:" + this.ctx.name;
     if (event.caller !== plugin && !event.caller.startsWith(plugin + ":")) {
       for (const b of this.store.list(event.sessionId)) {
@@ -205,10 +265,13 @@ export class Bridge {
     this.wake();
   }
 
+  private track(task: Promise<void>) {
+    const tracked = task.finally(() => this.notices.delete(tracked));
+    this.notices.add(tracked);
+  }
+
   private notice(task: Promise<void>) {
-    this.notices.add(task);
-    void task.catch(() => this.ctx.log("Photon progress or interaction notification failed."))
-      .finally(() => this.notices.delete(task));
+    this.track(task.catch(() => this.ctx.log("Photon progress or interaction notification failed.")));
   }
 
   tool(event: AgentToolRunEvent) {
@@ -221,26 +284,67 @@ export class Bridge {
   }
 
   interaction(i: AgentInteractionEvent) {
-    if (!i.runId || (i.kind !== "approval" && i.kind !== "question")) return;
+    if (this.controller.signal.aborted || !i.runId || (i.kind !== "approval" && i.kind !== "question")) return;
+    if (this.endedRuns.has(i.runId)) return;
+    const code = i.interactionId;
+    const now = Date.now();
+    if (Date.parse(i.expiresAt) <= now) {
+      this.clearInteraction(code);
+      return;
+    }
+    let matched = false;
     for (const b of this.store.pending(i.runId)) {
       const rule = this.outbound(b);
       if (!rule || b.session !== i.sessionId || !b.address.message) continue;
-      const code = i.interactionId;
-      if (this.notified.has(code)) continue;
-      this.notified.set(code, i.runId);
+      matched = true;
+      let entry = this.notified.get(code);
+      if (entry) {
+        if (entry.status !== "failed" || entry.attempts >= MAX_INTERACTION_ATTEMPTS || now < entry.nextAt) continue;
+      } else {
+        entry = { runId: i.runId, status: "sending", attempts: 0, nextAt: 0, seq: ++this.interactionSeq };
+        this.notified.set(code, entry);
+      }
+      const controller = new AbortController();
+      entry.status = "sending";
+      entry.controller = controller;
+      let text: string;
+      let idempotencyKey: string;
       if (!b.trusted || !rule.trusted || !rule.interactions || b.user !== i.ownerUserId ||
           !b.address.direct || b.address.platform === "email") {
-        const text = i.kind === "approval" ? "Waiting for approval in Windline." : "Waiting for an answer in Windline.";
-        this.notice(this.api.send(b.address, { type: "text", format: "plain", text }, key(code, "waiting")));
-        continue;
+        this.prompts.delete(code);
+        text = i.kind === "approval" ? "Waiting for approval in Windline." : "Waiting for an answer in Windline.";
+        idempotencyKey = key(code, "waiting");
+      } else {
+        this.prompts.set(code, { binding: b, interaction: i });
+        const choices = i.options?.map(o => o.id + " " + o.label).join("\n") ?? "";
+        const commands = i.kind === "approval" ? "/approve " + code + " or /deny " + code
+          : "/answer " + code + " TEXT" + (choices ? "\n" + choices + "\n/choose " + code + " ID" : "");
+        text = i.prompt + "\n" + commands;
+        idempotencyKey = key(code, "prompt");
       }
-      this.prompts.set(code, { binding: b, interaction: i });
-      const choices = i.options?.map(o => o.id + " " + o.label).join("\n") ?? "";
-      const commands = i.kind === "approval" ? "/approve " + code + " or /deny " + code
-        : "/answer " + code + " TEXT" + (choices ? "\n" + choices + "\n/choose " + code + " ID" : "");
-      this.notice(this.api.send(b.address, { type: "text", format: "plain", text: i.prompt + "\n" + commands },
-        key(i.interactionId, "prompt")));
+      let send: Promise<void>;
+      try {
+        send = Promise.resolve(this.api.send(b.address, { type: "text", format: "plain", text }, idempotencyKey, controller.signal));
+      } catch (error) {
+        send = Promise.reject(error);
+      }
+      const current = entry;
+      this.track(send.then(() => {
+        if (this.notified.get(code) !== current || current.controller !== controller) return;
+        current.status = "sent";
+        current.controller = undefined;
+      }, () => {
+        if (this.notified.get(code) !== current || current.controller !== controller) return;
+        current.controller = undefined;
+        if (controller.signal.aborted || this.controller.signal.aborted) return;
+        current.attempts += 1;
+        current.status = "failed";
+        const backoff = Math.min(INTERACTION_MAX_DELAY_MS, INTERACTION_BASE_DELAY_MS * 2 ** (current.attempts - 1));
+        current.nextAt = Date.now() + backoff;
+        this.ctx.log("Photon progress or interaction notification failed.");
+      }));
     }
+    if (!matched) this.clearInteraction(code);
   }
 
   async react(run: string, session: string, owner: string, callId: string, reaction: string, signal: AbortSignal) {
@@ -279,11 +383,17 @@ export class Bridge {
     if (!run || run.sessionId !== d.session || run.kind !== "turn") return;
     if (!run.outcome) {
       if (d.address.message && run.status === "running") {
+        const before = this.interactionSeq;
         const state = await call("getSessionState", d.session, auth);
-        for (const prompt of state.interactions ?? []) if (prompt.runId === d.run) this.interaction(prompt);
+        const prompts = (state.interactions ?? []).filter(
+          prompt => prompt.runId === d.run && (prompt.kind === "approval" || prompt.kind === "question"),
+        );
+        this.reconcileInteractions(d.run, prompts, before);
+        for (const prompt of prompts) this.interaction(prompt);
       }
       return "waiting";
     }
+    this.clearRun(d.run);
     if (run.outcome !== "completed" && !d.address.message) return;
     const { text, files } = run.outcome === "completed" ? await this.response(d, run.messageId)
       : { text: run.outcome === "failed" ? "The Windline turn failed." : "The Windline turn was cancelled.", files: [] };
@@ -307,12 +417,16 @@ export class Bridge {
       if (this.controller.signal.aborted) break;
       try {
         if (await this.deliver(d) === "waiting") this.store.defer(d, false);
-        else this.store.finish(d);
+        else {
+          this.store.finish(d);
+          if (!this.store.pending(d.run).length) this.clearRun(d.run);
+        }
       } catch (error) {
         if (this.controller.signal.aborted) break;
         if (d.attempts >= 9) {
           this.ctx.log("Photon delivery exhausted 10 attempts for run " + d.run + ". Check session history.");
           this.store.finish(d);
+          if (!this.store.pending(d.run).length) this.clearRun(d.run);
         } else {
           this.ctx.log("Photon delivery failed for run " + d.run + " (" + problem(error) + "). Retrying.");
           this.store.defer(d, true);
@@ -336,6 +450,7 @@ export class Bridge {
   async close() {
     this.controller.abort();
     clearInterval(this.timer);
+    for (const n of this.notified.values()) n.controller?.abort();
     await Promise.allSettled([this.listener, this.worker, ...this.notices]);
     this.store.close();
   }

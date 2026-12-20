@@ -29,7 +29,7 @@ function event(id: number, text: string, sender = human) {
   };
 }
 
-test.each(["new", "existing"] as const)("nested Photon principal with %s session, reconnect and replay", async target => {
+test.each(["new", "retry", "existing"] as const)("nested Photon principal with %s session, reconnect and replay", async target => {
   await using temp = await mkdtempDisposable(join(tmpdir(), "photon-test-"));
   const home = temp.path;
   const plugins = join(home, "plugins");
@@ -102,6 +102,8 @@ test.each(["new", "existing"] as const)("nested Photon principal with %s session
   const auth: string[] = [];
   const messages: unknown[] = [];
   const keys: (string | null)[] = [];
+  const failedApprovalKeys: (string | null)[] = [];
+  let failApprovalOnce = target === "retry";
   let answer: (text: string) => void;
   const server = Bun.serve({
     hostname: "127.0.0.1", port: 0,
@@ -109,8 +111,13 @@ test.each(["new", "existing"] as const)("nested Photon principal with %s session
       auth.push(req.headers.get("authorization") ?? "");
       if (server.upgrade(req)) return;
       const body = await req.json() as {content:{text?:string}};
-      messages.push(body);
       const code = body.content.text?.match(/\/approve (\S+)/)?.[1];
+      if (code && failApprovalOnce) {
+        failApprovalOnce = false;
+        failedApprovalKeys.push(req.headers.get("idempotency-key"));
+        return Response.json({ ...event(5, "reply").data.object, status: "failed" }, { status: 202 });
+      }
+      messages.push(body);
       if (code) answer("/approve " + code);
       keys.push(req.headers.get("idempotency-key"));
       return Response.json({ ...event(5, "reply").data.object, status: "dispatched" }, {status: 202});
@@ -157,7 +164,7 @@ routes = [{ spaceId = "${space}", ${sessionId ? `sessionId = "${sessionId}"` : `
     try {
       expect(core.rejected, logs.join("\n")).toEqual([]);
       const expected = sessionId ? 4 : 5;
-      for (let i = 0; i < 150 && messages.length < expected; i++) await Bun.sleep(40);
+      for (let i = 0; i < 250 && messages.length < expected; i++) await Bun.sleep(40);
       expect(starts, logs.join("\n")).toEqual([0, 22]);
       expect(auth.every(h => h === "Bearer fixture-key")).toBe(true);
       expect(requests, logs.join("\n")).toHaveLength(2);
@@ -183,6 +190,11 @@ routes = [{ spaceId = "${space}", ${sessionId ? `sessionId = "${sessionId}"` : `
       expect(JSON.stringify(messages)).not.toContain("private");
       expect(keys.every(Boolean)).toBe(true);
       expect(new Set(keys).size).toBe(expected);
+      if (target === "retry") {
+        expect(failedApprovalKeys).toHaveLength(1);
+        expect(keys).toContain(failedApprovalKeys[0]);
+        expect(logs.some(line => line.includes("Photon progress or interaction notification failed."))).toBe(true);
+      }
     } finally { await core.stop(); }
   } finally {
     if (old === undefined) delete process.env.PHOTON_API_KEY;

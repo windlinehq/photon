@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { mkdtempDisposable } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -21,13 +21,17 @@ function delivery(seq: number, text = "hi", changes = {}): EventStreamItem {
 function fixture(dir: string, rule: Route = route) {
   const messages: SendMessageInput[] = [];
   const answers: unknown[][] = [];
-  const outputs: { to: Address; content: SendContent; key: string }[] = [];
+  const outputs: { to: Address; content: SendContent; key: string; signal?: AbortSignal }[] = [];
+  const logs: string[] = [];
   const principals = new Map<string, string>();
   const senders: string[] = [];
   let failInput = false;
   let failOutput = false;
+  let runState: Record<string, unknown> = {kind:"turn", outcome:"completed", sessionId:"existing", messageId:"input"};
+  let interactions: AgentInteractionEvent[] = [];
+  let onSend: ((to: Address, content: SendContent, key: string, signal?: AbortSignal) => Promise<void> | void) | undefined;
   const ctx = {
-    name: "windline-photon", dataDir: dir, log() {},
+    name: "windline-photon", dataDir: dir, log(line: string) { logs.push(line); },
     tokens: { mint: ({ userId }: {userId: string}) => ({token:userId}),
       signDelegation: ({ token }: {token:string}) => ({delegation:token, plugin:"agent", expiresAt:Infinity}) },
     scopes: { providers: () => ["agent"] },
@@ -41,7 +45,13 @@ function fixture(dir: string, rule: Route = route) {
           if (failInput) throw new Error("unavailable");
           messages.push(args[0] as SendMessageInput);
           return {runId:"run"};
-        case "getRun": return {kind:"turn", outcome:"completed", sessionId:"existing", messageId:"input"};
+        case "getRun": return runState;
+        case "getSessionState": return {
+          session: {id:"existing", status:"active", ownerUserId:"owner"},
+          compacting: false,
+          queuedInputs: [],
+          ...(interactions.length ? { interactions } : {}),
+        };
         case "getSessionMessages": return [
           {id:"input", role:"user", seq:1},
           {id:"draft", role:"assistant", runId:args[0] === "existing" ? "run" : "", parts:[{type:"text",text:"draft"}]},
@@ -56,8 +66,9 @@ function fixture(dir: string, rule: Route = route) {
     }}),
   } as unknown as PluginContext;
   class Fake extends Transport {
-    async send(to: Address, content: SendContent, key: string) {
-      outputs.push({to,content,key});
+    async send(to: Address, content: SendContent, key: string, signal?: AbortSignal) {
+      outputs.push({to,content,key,signal});
+      if (onSend) return onSend(to, content, key, signal);
       if (failOutput) throw new Error("timeout");
     }
     async upload() { return "uploaded"; }
@@ -66,7 +77,14 @@ function fixture(dir: string, rule: Route = route) {
     const controller = new AbortController();
     return new Bridge(ctx, [rule], new Fake(projectId, "test", controller.signal), controller);
   }
-  return { open, principals, senders, messages, answers, outputs, failSend: (b:boolean) => failOutput=b, failReceive: (b:boolean) => failInput=b };
+  return {
+    open, principals, senders, messages, answers, outputs, logs,
+    failSend: (b:boolean) => failOutput=b,
+    failReceive: (b:boolean) => failInput=b,
+    setRun: (r: Record<string, unknown>) => runState = r,
+    setInteractions: (list: AgentInteractionEvent[]) => interactions = list,
+    setSend: (fn?: (to: Address, content: SendContent, key: string, signal?: AbortSignal) => Promise<void> | void) => onSend = fn,
+  };
 }
 
 test("resumes pending replies after restart and suppresses duplicate events even with new sequence numbers", async () => {
@@ -262,4 +280,392 @@ test("SDK transfers multipart files and chooses the right parent for a send", as
     expect(bodies.map(x=>x.parentMessageId)).toEqual(["parent",undefined,undefined]);
     expect(auth.every(x=>x==="Bearer test")).toBe(true);
   } finally { await server.stop(true); }
+});
+
+test("failed UI-only approval and question waiting notices recover on getSessionState refresh without leaking details", async () => {
+  await using temp = await mkdtempDisposable(join(tmpdir(), "photon-"));
+  const f = fixture(temp.path, {...route, userId:"writer", toolUpdates:true});
+  let now = 1_700_000_000_000;
+  const clock = spyOn(Date, "now").mockImplementation(() => now);
+  const b = f.open();
+  try {
+    f.setRun({kind:"turn", status:"running", sessionId:"existing", messageId:"input"});
+    await b.process(delivery(1));
+    const common = {runId:"run", sessionId:"existing", ownerUserId:"owner"};
+    b.tool({...common, toolName:"Subagent", callId:"call"} as AgentToolRunEvent);
+    const approval = {
+      ...common, kind:"approval", prompt:"secret tool args", interactionId:"int-wait-1",
+      expiresAt: new Date(now + 60_000).toISOString(),
+    } as AgentInteractionEvent;
+    const question = {
+      ...common, kind:"question", prompt:"secret question", interactionId:"int-q-1",
+      expiresAt: new Date(now + 60_000).toISOString(),
+    } as AgentInteractionEvent;
+    f.setInteractions([approval, question]);
+    f.failSend(true);
+    b.interaction(approval);
+    b.interaction(question);
+    await Bun.sleep(0);
+    expect(f.outputs).toHaveLength(3);
+    expect(f.outputs[0].content).toEqual({type:"text", format:"plain", text:"Using Subagent"});
+    expect(f.outputs[1].content).toEqual({type:"text", format:"plain", text:"Waiting for approval in Windline."});
+    expect(f.outputs[2].content).toEqual({type:"text", format:"plain", text:"Waiting for an answer in Windline."});
+
+    // Does not retry before backoff elapses.
+    f.failSend(false);
+    now += 1_000;
+    await b.flush();
+    await Bun.sleep(0);
+    expect(f.outputs).toHaveLength(3);
+
+    // Retries after backoff with the same idempotency keys, then deduplicates.
+    now += 2_000;
+    await b.flush();
+    await Bun.sleep(0);
+    expect(f.outputs).toHaveLength(5);
+    expect(f.outputs[3].content).toEqual({type:"text", format:"plain", text:"Waiting for approval in Windline."});
+    expect(f.outputs[3].key).toBe(f.outputs[1].key);
+    expect(f.outputs[4].content).toEqual({type:"text", format:"plain", text:"Waiting for an answer in Windline."});
+    expect(f.outputs[4].key).toBe(f.outputs[2].key);
+
+    now += 5_000;
+    await b.flush();
+    await Bun.sleep(0);
+    expect(f.outputs).toHaveLength(5);
+
+    // Still rejects Photon approval/answer commands (no trust expansion) and leaks no private data.
+    await b.process(delivery(2, "/approve int-wait-1"));
+    await b.process(delivery(3, "/answer int-q-1 yes"));
+    expect(f.answers).toHaveLength(0);
+    const leaked = JSON.stringify({ outputs: f.outputs, logs: f.logs });
+    for (const secret of ["secret tool args", "secret question", "int-wait-1", "int-q-1"]) {
+      expect(leaked).not.toContain(secret);
+    }
+  } finally {
+    clock.mockRestore();
+    await b.close();
+  }
+});
+
+test("failed interactive approval prompt retries with same idempotency key and accepts command", async () => {
+  await using temp = await mkdtempDisposable(join(tmpdir(), "photon-"));
+  const f = fixture(temp.path, {...route, trusted:true, interactions:true});
+  let now = 1_700_000_000_000;
+  const clock = spyOn(Date, "now").mockImplementation(() => now);
+  const b = f.open();
+  try {
+    f.setRun({kind:"turn", status:"running", sessionId:"existing", messageId:"input"});
+    await b.process(delivery(1));
+    const event = {
+      runId:"run", sessionId:"existing", ownerUserId:"owner",
+      kind:"approval", prompt:"Approve command?", interactionId:"int-prompt-1",
+      operationRef:{kind:"tool_call", id:"call"},
+      expiresAt: new Date(now + 60_000).toISOString(),
+    } as AgentInteractionEvent;
+    f.setInteractions([event]);
+    f.failSend(true);
+    b.interaction(event);
+    await Bun.sleep(0);
+    expect(f.outputs).toHaveLength(1);
+
+    f.failSend(false);
+    now += 2_000;
+    await b.flush();
+    await Bun.sleep(0);
+    expect(f.outputs).toHaveLength(2);
+    expect(f.outputs[1].content).toEqual(f.outputs[0].content);
+    expect(f.outputs[1].key).toBe(f.outputs[0].key);
+
+    // Subsequent poll does not duplicate.
+    now += 2_000;
+    await b.flush();
+    await Bun.sleep(0);
+    expect(f.outputs).toHaveLength(2);
+
+    await b.process(delivery(2, "/approve int-prompt-1"));
+    expect(f.answers).toHaveLength(1);
+    expect(f.answers[0]?.[0]).toBe("int-prompt-1");
+  } finally {
+    clock.mockRestore();
+    await b.close();
+  }
+});
+
+test("in-flight interaction notice suppresses concurrent duplicates and retries once if it fails", async () => {
+  await using temp = await mkdtempDisposable(join(tmpdir(), "photon-"));
+  const f = fixture(temp.path, {...route, trusted:true, interactions:true});
+  let now = 1_700_000_000_000;
+  const clock = spyOn(Date, "now").mockImplementation(() => now);
+  const b = f.open();
+  try {
+    f.setRun({kind:"turn", status:"running", sessionId:"existing", messageId:"input"});
+    await b.process(delivery(1));
+    const event = {
+      runId:"run", sessionId:"existing", ownerUserId:"owner",
+      kind:"approval", prompt:"Slow send?", interactionId:"int-inflight-1",
+      expiresAt: new Date(now + 60_000).toISOString(),
+    } as AgentInteractionEvent;
+    f.setInteractions([event]);
+
+    let rejectFirst!: (err: Error) => void;
+    let resolveSecond!: () => void;
+    f.setSend(() => {
+      if (f.outputs.length === 1) return new Promise<void>((_, reject) => { rejectFirst = reject; });
+      return new Promise<void>(resolve => { resolveSecond = resolve; });
+    });
+
+    b.interaction(event);
+    b.interaction(event);
+    await b.flush();
+    now += 5_000;
+    await b.flush();
+    expect(f.outputs).toHaveLength(1);
+
+    // First in-flight attempt fails -> respects backoff before retrying.
+    rejectFirst(new Error("timeout"));
+    await Bun.sleep(0);
+    now += 1_999;
+    await b.flush();
+    expect(f.outputs).toHaveLength(1);
+
+    // After backoff, starts second attempt; duplicate refresh while in flight is suppressed.
+    now += 1;
+    await b.flush();
+    b.interaction(event);
+    expect(f.outputs).toHaveLength(2);
+    expect(f.outputs[1].key).toBe(f.outputs[0].key);
+
+    resolveSecond();
+    await Bun.sleep(0);
+    now += 10_000;
+    await b.flush();
+    expect(f.outputs).toHaveLength(2);
+  } finally {
+    clock.mockRestore();
+    await b.close();
+  }
+});
+
+test("interaction notice retries follow exponential backoff and stop at the attempt limit", async () => {
+  await using temp = await mkdtempDisposable(join(tmpdir(), "photon-"));
+  const f = fixture(temp.path, {...route, userId:"writer"});
+  let now = 1_700_000_000_000;
+  const clock = spyOn(Date, "now").mockImplementation(() => now);
+  const b = f.open();
+  try {
+    f.setRun({kind:"turn", status:"running", sessionId:"existing", messageId:"input"});
+    await b.process(delivery(1));
+    const event = {
+      runId:"run", sessionId:"existing", ownerUserId:"owner",
+      kind:"approval", prompt:"sensitive prompt", interactionId:"int-bound-1",
+      expiresAt: new Date(now + 600_000).toISOString(),
+    } as AgentInteractionEvent;
+    f.setInteractions([event]);
+    f.failSend(true);
+
+    b.interaction(event);
+    await Bun.sleep(0);
+    expect(f.outputs).toHaveLength(1);
+
+    for (const [index, waitMs] of [2_000, 4_000, 8_000, 16_000, 30_000].entries()) {
+      now += waitMs - 1;
+      await b.flush();
+      await Bun.sleep(0);
+      expect(f.outputs).toHaveLength(index + 1);
+
+      // Delivery was deferred by 2s on the previous flush; step past both defer and backoff.
+      now += 2_000;
+      await b.flush();
+      await Bun.sleep(0);
+      expect(f.outputs).toHaveLength(index + 2);
+    }
+
+    // Attempt 6 failed -> further polls do not retry past the bound.
+    now += 60_000;
+    await b.flush();
+    now += 60_000;
+    await b.flush();
+    await Bun.sleep(0);
+    expect(f.outputs).toHaveLength(6);
+    expect(new Set(f.outputs.map(o => o.key)).size).toBe(1);
+    const logged = f.logs.join("\n");
+    expect(logged).not.toContain("sensitive prompt");
+    expect(logged).not.toContain("int-bound-1");
+    expect(logged).not.toContain("timeout");
+  } finally {
+    clock.mockRestore();
+    await b.close();
+  }
+});
+
+test("stale interaction notices are cancelled or skipped once answered, expired, ended, or detached", async () => {
+  let now = 1_700_000_000_000;
+  const clock = spyOn(Date, "now").mockImplementation(() => now);
+  try {
+    // 1. Answered in Windline UI (both failed retry and in-flight abort).
+    {
+      await using sub = await mkdtempDisposable(join(tmpdir(), "photon-ui-"));
+      const f = fixture(sub.path, {...route, trusted:true, interactions:true});
+      const b = f.open();
+      try {
+        f.setRun({kind:"turn", status:"running", sessionId:"existing", messageId:"input"});
+        await b.process(delivery(1));
+        const failed = {
+          runId:"run", sessionId:"existing", ownerUserId:"owner",
+          kind:"approval", prompt:"Approve A?", interactionId:"int-ui-1",
+          expiresAt: new Date(now + 60_000).toISOString(),
+        } as AgentInteractionEvent;
+        const inflight = {
+          runId:"run", sessionId:"existing", ownerUserId:"owner",
+          kind:"approval", prompt:"Approve B?", interactionId:"int-ui-2",
+          expiresAt: new Date(now + 60_000).toISOString(),
+        } as AgentInteractionEvent;
+        f.setInteractions([failed, inflight]);
+        f.failSend(true);
+        b.interaction(failed);
+        await Bun.sleep(0);
+        let inflightSignal: AbortSignal | undefined;
+        f.setSend((_, __, ___, signal) => {
+          inflightSignal = signal;
+          return new Promise<void>((_, reject) => signal?.addEventListener("abort", () => reject(new Error("aborted"))));
+        });
+        b.interaction(inflight);
+        expect(f.outputs).toHaveLength(2);
+        const logCountBefore = f.logs.length;
+
+        // Both answered in UI before retry/completion.
+        f.setSend(undefined);
+        f.failSend(false);
+        f.setInteractions([]);
+        now += 2_000;
+        await b.flush();
+        await Bun.sleep(0);
+        expect(f.outputs).toHaveLength(2);
+        expect(inflightSignal?.aborted).toBe(true);
+        expect(f.logs).toHaveLength(logCountBefore);
+        await b.process(delivery(2, "/approve int-ui-1"));
+        expect(f.answers).toHaveLength(0);
+      } finally { await b.close(); }
+    }
+
+    // 2. Answered via Photon command blocks stale getSessionState retry.
+    {
+      await using sub = await mkdtempDisposable(join(tmpdir(), "photon-cmd-"));
+      const f = fixture(sub.path, {...route, trusted:true, interactions:true});
+      const b = f.open();
+      try {
+        f.setRun({kind:"turn", status:"running", sessionId:"existing", messageId:"input"});
+        await b.process(delivery(1));
+        const event = {
+          runId:"run", sessionId:"existing", ownerUserId:"owner",
+          kind:"approval", prompt:"Approve cmd?", interactionId:"int-cmd-1",
+          expiresAt: new Date(now + 60_000).toISOString(),
+        } as AgentInteractionEvent;
+        f.setInteractions([event]);
+        f.failSend(true);
+        b.interaction(event);
+        await Bun.sleep(0);
+        expect(f.outputs).toHaveLength(1);
+
+        await b.process(delivery(2, "/approve int-cmd-1"));
+        expect(f.answers).toHaveLength(1);
+
+        // Even if getSessionState still returns the stale interaction briefly, no retry is sent.
+        f.failSend(false);
+        now += 2_000;
+        await b.flush();
+        await Bun.sleep(0);
+        expect(f.outputs).toHaveLength(1);
+      } finally { await b.close(); }
+    }
+
+    // 3. Expired interaction is not retried.
+    {
+      await using sub = await mkdtempDisposable(join(tmpdir(), "photon-exp-"));
+      const f = fixture(sub.path, {...route, userId:"writer"});
+      const b = f.open();
+      try {
+        f.setRun({kind:"turn", status:"running", sessionId:"existing", messageId:"input"});
+        await b.process(delivery(1));
+        const event = {
+          runId:"run", sessionId:"existing", ownerUserId:"owner",
+          kind:"approval", prompt:"Approve exp?", interactionId:"int-exp-1",
+          expiresAt: new Date(now + 1_500).toISOString(),
+        } as AgentInteractionEvent;
+        f.setInteractions([event]);
+        f.failSend(true);
+        b.interaction(event);
+        await Bun.sleep(0);
+        expect(f.outputs).toHaveLength(1);
+
+        f.failSend(false);
+        now += 2_000;
+        await b.flush();
+        await Bun.sleep(0);
+        expect(f.outputs).toHaveLength(1);
+      } finally { await b.close(); }
+    }
+
+    // 4. Ended run blocks retries and late interaction events.
+    {
+      await using sub = await mkdtempDisposable(join(tmpdir(), "photon-end-"));
+      const f = fixture(sub.path, {...route, userId:"writer"});
+      const b = f.open();
+      try {
+        f.setRun({kind:"turn", status:"running", sessionId:"existing", messageId:"input"});
+        await b.process(delivery(1));
+        const event = {
+          runId:"run", sessionId:"existing", ownerUserId:"owner",
+          kind:"approval", prompt:"Approve end?", interactionId:"int-end-1",
+          expiresAt: new Date(now + 60_000).toISOString(),
+        } as AgentInteractionEvent;
+        f.setInteractions([event]);
+        f.failSend(true);
+        b.interaction(event);
+        await Bun.sleep(0);
+        expect(f.outputs).toHaveLength(1);
+
+        f.failSend(false);
+        b.ended({kind:"turn", sessionId:"existing", runId:"run", caller:"plugin:windline-photon", ownerUserId:"owner"} as AgentRunEndedEvent);
+        now += 2_000;
+        b.interaction(event);
+        await Bun.sleep(0);
+        expect(f.outputs).toHaveLength(1);
+      } finally { await b.close(); }
+    }
+
+    // 5. Detached or reassigned nested principal stops retries.
+    {
+      await using sub = await mkdtempDisposable(join(tmpdir(), "photon-princ-"));
+      const f = fixture(sub.path, {spaceId:"space", sessionId:"existing", trusted:true, interactions:true});
+      const b = f.open();
+      const from = { sentBy: {kind:"human", id:"pho_usr_phone"} };
+      const principal = "plugin:windline-photon:pho_usr_phone";
+      try {
+        f.principals.set(principal, "owner");
+        f.setRun({kind:"turn", status:"running", sessionId:"existing", messageId:"input"});
+        await b.process(delivery(1, "hello", from));
+        const event = {
+          runId:"run", sessionId:"existing", ownerUserId:"owner",
+          kind:"approval", prompt:"Approve principal?", interactionId:"int-princ-1",
+          expiresAt: new Date(now + 60_000).toISOString(),
+        } as AgentInteractionEvent;
+        f.setInteractions([event]);
+        f.failSend(true);
+        b.interaction(event);
+        await Bun.sleep(0);
+        expect(f.outputs).toHaveLength(1);
+
+        f.failSend(false);
+        f.principals.set(principal, "other");
+        now += 2_000;
+        await b.flush();
+        b.interaction(event);
+        await Bun.sleep(0);
+        expect(f.outputs).toHaveLength(1);
+      } finally { await b.close(); }
+    }
+  } finally {
+    clock.mockRestore();
+  }
 });
