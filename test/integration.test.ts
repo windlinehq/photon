@@ -29,7 +29,7 @@ function event(id: number, text: string, sender = human) {
   };
 }
 
-test("Photon socket through Core, Context and Agent, including a reconnect and a replay", async () => {
+test.each(["new", "existing"] as const)("nested Photon principal with %s session, reconnect and replay", async target => {
   await using temp = await mkdtempDisposable(join(tmpdir(), "photon-test-"));
   const home = temp.path;
   const plugins = join(home, "plugins");
@@ -71,6 +71,7 @@ test("Photon socket through Core, Context and Agent, including a reconnect and a
   const call = <K extends keyof AgentScope>(method: K, ...args: Parameters<NonNullable<AgentScope[K]>>) =>
     ctx.scope("agent@1").call(method, ...args) as ReturnType<NonNullable<AgentScope[K]>>;
   let project: string;
+  let sessionId: string | undefined;
   try {
     expect(bootstrap.rejected).toEqual([]);
     const p = bootstrap.permissions;
@@ -80,15 +81,21 @@ test("Photon socket through Core, Context and Agent, including a reconnect and a
     p.attachPrincipal("plugin:windline-photon", service.id);
     for (const node of ["agent.projects.write", "agent.projects.read", "inference.run", "agent.sessions.create", "photon.react"]) {
       p.grantUserPermission(owner.id, node);
-      p.grantUserPermission(service.id, node);
+      if (node !== "agent.projects.write") p.grantUserPermission(service.id, node);
     }
-    p.grantUserPermission(service.id, p.mintTokenNode(owner.id));
+    p.attachPrincipal("plugin:windline-photon:" + human, owner.id);
+    expect(p.check({principal:"plugin:windline-photon", permission:p.mintTokenNode(owner.id)}).allowed).toBe(false);
     p.grantUserPermission(service.id, "context.decorators.write");
     const { token } = bootstrap.tokens.mint({ userId: owner.id });
     const { delegation } = ctx.tokens.signDelegation({ token, plugin: "windline-agent" });
     project = (await call("createProject", {
       name: "Test", workspaceDir: home, delegation, defaultModel: {provider:"fixture", model:"model"},
     })).id;
+    if (target === "existing") {
+      sessionId = (await call("createSession", {projectId: project, delegation, approvalMode: "bypass"})).id;
+      p.grantUserPermission(service.id, `agent.sessions.${sessionId}.read`);
+      p.grantUserPermission(service.id, `agent.sessions.${sessionId}.write`);
+    }
   } finally { await bootstrap.stop(); }
 
   const starts: number[] = [];
@@ -141,7 +148,7 @@ test("Photon socket through Core, Context and Agent, including a reconnect and a
   await writeFile(join(home, "config.toml"), `[windline-photon]
 enabled = true
 projectId = "${projectId}"
-routes = [{ senderId = "${human}", spaceId = "${space}", userId = "owner", projectId = "${project}", trusted = true, interactions = true, toolUpdates = true }]
+routes = [{ spaceId = "${space}", ${sessionId ? `sessionId = "${sessionId}"` : `projectId = "${project}"`}, trusted = true, interactions = true, toolUpdates = true }]
 `);
   const old = process.env.PHOTON_API_KEY;
   process.env.PHOTON_API_KEY = "fixture-key";
@@ -149,14 +156,24 @@ routes = [{ senderId = "${human}", spaceId = "${space}", userId = "owner", proje
     const core = await start();
     try {
       expect(core.rejected, logs.join("\n")).toEqual([]);
-      for (let i = 0; i < 150 && messages.length < 5; i++) await Bun.sleep(40);
+      const expected = sessionId ? 4 : 5;
+      for (let i = 0; i < 150 && messages.length < expected; i++) await Bun.sleep(40);
       expect(starts, logs.join("\n")).toEqual([0, 22]);
       expect(auth.every(h => h === "Bearer fixture-key")).toBe(true);
       expect(requests, logs.join("\n")).toHaveLength(2);
       expect(requests[0].ownerUserId).toBe("owner");
       expect(requests[0].handoff?.sessionId).toBe(requests[1].handoff?.sessionId);
       expect(JSON.stringify(requests[0].handoff?.entries)).toContain("Photon message");
-      expect(messages, logs.join("\n")).toHaveLength(5);
+      const actualSession = requests[0].handoff!.sessionId;
+      if (sessionId) expect(actualSession).toBe(sessionId);
+      const token = core.tokens.mint({ userId: "owner" }).token;
+      const { delegation } = ctx.tokens.signDelegation({ token, plugin: "windline-agent" });
+      const entries = await call("getSessionMessages", actualSession, {delegation});
+      expect(entries.filter(m => m.role === "user").map(m => [m.caller, !!m.untrusted])).toEqual([
+        ["plugin:windline-photon:" + human, false], ["plugin:windline-photon:" + human, false],
+      ]);
+      expect(messages, logs.join("\n")).toHaveLength(expected);
+      expect(messages.some(m => JSON.stringify(m).includes("/approve"))).toBe(!sessionId);
       expect(messages).toContainEqual({
         spaceId: space, senderId: receiver, parentMessageId: "pho_msg_3",
         content: {type:"reaction", kind:"emoji", reaction:"\u{1F44D}"},
@@ -165,7 +182,7 @@ routes = [{ senderId = "${human}", spaceId = "${space}", userId = "owner", proje
         expect(messages).toContainEqual({spaceId: space, senderId: receiver, content: {type:"text",format:"plain",text}});
       expect(JSON.stringify(messages)).not.toContain("private");
       expect(keys.every(Boolean)).toBe(true);
-      expect(new Set(keys).size).toBe(5);
+      expect(new Set(keys).size).toBe(expected);
     } finally { await core.stop(); }
   } finally {
     if (old === undefined) delete process.env.PHOTON_API_KEY;

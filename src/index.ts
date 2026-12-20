@@ -8,7 +8,8 @@ import { Transport } from "./photon";
 const decorator: MessageDecoratorInput = {
   id: "windline-photon.sender", priority: 10, channels: ["photon"],
   decorate({ caller, meta, role }) {
-    if (caller !== "plugin:windline-photon" || role !== "user" || !meta) return null;
+    if (role !== "user" || !meta || (caller !== "plugin:windline-photon" &&
+        caller !== "plugin:windline-photon:" + meta.senderId)) return null;
     return "[Photon message] " + JSON.stringify({
       platform: meta.platform, sender: meta.sender, senderId: meta.senderId, receivedAt: meta.receivedAt,
     });

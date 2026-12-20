@@ -22,6 +22,8 @@ function fixture(dir: string, rule: Route = route) {
   const messages: SendMessageInput[] = [];
   const answers: unknown[][] = [];
   const outputs: { to: Address; content: SendContent; key: string }[] = [];
+  const principals = new Map<string, string>();
+  const senders: string[] = [];
   let failInput = false;
   let failOutput = false;
   const ctx = {
@@ -29,7 +31,10 @@ function fixture(dir: string, rule: Route = route) {
     tokens: { mint: ({ userId }: {userId: string}) => ({token:userId}),
       signDelegation: ({ token }: {token:string}) => ({delegation:token, plugin:"agent", expiresAt:Infinity}) },
     scopes: { providers: () => ["agent"] },
-    scope: () => ({ async call(method: string, ...args: unknown[]) {
+    permissions: { resolvePrincipal: (principal: string) => principals.get(principal) ?? null },
+    scope: () => ({
+      as(sender: string) { senders.push(sender); return this; },
+      async call(method: string, ...args: unknown[]) {
       switch (method) {
         case "getSession": return {id:"existing", status:"active", ownerUserId:"owner"};
         case "sendMessage":
@@ -61,7 +66,7 @@ function fixture(dir: string, rule: Route = route) {
     const controller = new AbortController();
     return new Bridge(ctx, [rule], new Fake(projectId, "test", controller.signal), controller);
   }
-  return { open, messages, answers, outputs, failSend: (b:boolean) => failOutput=b, failReceive: (b:boolean) => failInput=b };
+  return { open, principals, senders, messages, answers, outputs, failSend: (b:boolean) => failOutput=b, failReceive: (b:boolean) => failInput=b };
 }
 
 test("resumes pending replies after restart and suppresses duplicate events even with new sequence numbers", async () => {
@@ -100,6 +105,55 @@ test("unmapped people, agent echoes, other projects, signal messages and implici
       await b.process(delivery(i+1, "", changes));
     expect(f.messages).toHaveLength(0);
     expect(b.store.cursor()).toBe(6);
+  } finally { await b.close(); }
+});
+
+test("a space-only DM route checks the current nested principal before accepting and replying", async () => {
+  await using temp = await mkdtempDisposable(join(tmpdir(), "photon-"));
+  const f = fixture(temp.path, {spaceId:"space", sessionId:"existing", trusted:true, interactions:true});
+  const b = f.open();
+  const from = { sentBy: {kind:"human", id:"pho_usr_phone"} };
+  const principal = "plugin:windline-photon:pho_usr_phone";
+  try {
+    await b.process(delivery(1, "unknown", from));
+    f.principals.set(principal, "root");
+    await b.process(delivery(2, "root", from));
+    f.principals.set(principal, "owner");
+    await b.process(delivery(3, "group", {...from, space:{id:"space", kind:"group"}}));
+    await b.process(delivery(4, "hello", from));
+    expect(f.messages).toHaveLength(1);
+    expect(f.messages[0]).toMatchObject({principalUserId:"owner", untrusted:false});
+    expect(f.messages[0].delegation).toBeUndefined();
+    expect(f.senders).toEqual(["pho_usr_phone", "pho_usr_phone"]);
+    f.principals.set(principal, "other");
+    await b.flush();
+    expect(f.outputs).toHaveLength(0);
+    await b.process(delivery(5, "shared writer", from));
+    expect(f.messages[1]).toMatchObject({principalUserId:"other", untrusted:true});
+    f.principals.delete(principal);
+    await b.flush();
+    expect(f.outputs).toHaveLength(0);
+  } finally { await b.close(); }
+});
+
+test("a UI-only approval sends one status update without arguments or approval commands", async () => {
+  await using temp = await mkdtempDisposable(join(tmpdir(), "photon-"));
+  const f = fixture(temp.path, {...route, userId:"writer", toolUpdates:true});
+  const b = f.open();
+  try {
+    await b.process(delivery(1));
+    const common = {runId:"run",sessionId:"existing",ownerUserId:"owner"};
+    b.tool({...common,toolName:"subagent",callId:"call"} as AgentToolRunEvent);
+    const event = {...common,kind:"approval",prompt:"sensitive arguments",interactionId:"private-id",
+      expiresAt:new Date(Date.now()+5000).toISOString()} as AgentInteractionEvent;
+    b.interaction(event);
+    b.interaction(event);
+    await b.process(delivery(2,"/approve private-id"));
+    expect(f.answers).toHaveLength(0);
+    expect(f.outputs.map(o => o.content)).toEqual([
+      {type:"text",format:"plain",text:"Using subagent"},
+      {type:"text",format:"plain",text:"Waiting for approval in Windline."},
+    ]);
   } finally { await b.close(); }
 });
 
@@ -146,6 +200,9 @@ test("refuses ambiguous or privileged routes and keeps Unicode intact across chu
   expect(() => routes({routes:[{...route,userId:"root"}]})).toThrow("non-root");
   expect(() => routes({routes:[{...route,projectId:"p"}]})).toThrow("one Windline");
   expect(() => routes({routes:[{...route,spaceId:undefined}]})).toThrow("exact");
+  expect(() => routes({routes:[{sessionId:"existing"}]})).toThrow("spaceId or senderId");
+  expect(() => routes({routes:[{...route,senderId:undefined}]})).toThrow("requires a senderId");
+  expect(() => routes({routes:[route,{spaceId:"space",sessionId:"existing"}]})).toThrow("mix");
   const text = "a".repeat(1399) + "\u{1D11E}abc";
   expect(textChunks(text,"sms")[0]).toBe(text.slice(0,-3));
 });

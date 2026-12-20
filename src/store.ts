@@ -8,6 +8,7 @@ export interface Binding {
   session: string;
   user: string;
   target: string;
+  trusted?: boolean;
 }
 
 export interface Delivery extends Binding {

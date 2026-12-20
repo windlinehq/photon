@@ -6,7 +6,7 @@ The plugin uses `@photon-ai/api` with API date `2026-07-01`. It opens an outboun
 
 ## Install
 
-Use Bun, Windline Core, Windline Agent with SDK 0.4.1 message deduplication, and an inference provider. Install Windline Context for sender and timestamp decorations. Configure a working project or Agent default model first.
+Use Bun, Windline Core, Windline Agent with SDK 0.5.0 sender principal support, and an inference provider. Install Windline Context for sender and timestamp decorations. Configure a working project or Agent default model first.
 
 From the plugin checkout, install a snapshot into your Windline home.
 
@@ -29,26 +29,34 @@ The first command lists IDs and platform information for the last 20 received me
 
 ## Authorize a sender
 
-Map each Photon human ID to a Windline user. A plugin-created session belongs to the user who sent the first accepted message. Binding an existing session preserves its owner. Each additional writer needs read and write access to that session. Every writer can influence work executed with the owner's permissions. Only bind a shared chat to a session whose contents and capabilities are appropriate for everyone in the chat.
+Attach the plugin to a limited service account and each verified Photon human ID to the corresponding Windline user. The sender principal uses the stable Photon ID from `recent`. A phone number, email or display name in a message cannot establish identity.
 
-For a new installation the following example creates a limited user and a service account. Skip account creation and principal attachment for accounts and bindings you already have. Check your existing grants first.
+For example, connect an existing user named `alice` to a single existing session. Skip service creation and attachment when the plugin already has a service account. Use that account for the grants below.
 
 ```sh
-windline user create chat-user
 windline user create photon-service
 windline principal attach plugin:windline-photon photon-service
-windline permission grant chat-user agent.projects.read agent.sessions.create inference.run
-windline permission grant photon-service authentication.chat-user.mintToken \
-  agent.projects.read agent.sessions.create inference.run context.decorators.write
+windline permission grant photon-service inference.run context.decorators.write
+windline principal attach plugin:windline-photon:pho_usr_REPLACE alice
+windline permission grant photon-service \
+  agent.sessions.SESSION_ID.read agent.sessions.SESSION_ID.write
 ```
 
-Core requires the service user to have the mapped user's mint permission and all of that user's effective grants to issue a login. The example uses a dedicated user to keep this set small. Run `windline user info chat-user` to review grants. For IDs with special characters use the encoded mint node from the user's grants. The plugin rejects mappings to root. It caches a short-lived delegation in memory and stores no login tokens in its database.
+The service and the attached sender must be able to use inference and any permissioned tools. Shared writers also need read and write grants for that session. To let the plugin start sessions, grant `agent.sessions.create` to both the service and the human. The creator owns each new session. Existing sessions keep their owner. Every writer can influence work executed with the owner's permissions.
 
-Check that the Agent service user also has `agent.sessions.create`, permission to run the chosen inference provider, and `context.prompt.read` when using Context. Grant any required tool or provider permissions to the corresponding accounts. For the optional reaction tool, grant `photon.react` to both chat-user and photon-service and include `windline-photon/photon_react` if Agent has a tool allowlist.
+Agent checks the nested caller stamped by Core and the current attachment. The plugin needs no permission to mint a login for the sender. Unattached and root senders are ignored. To disconnect a sender, run `windline principal detach plugin:windline-photon:pho_usr_REPLACE`. New principal-based requests and pending replies stop matching that account. This does not cancel work already running.
+
+Check that the Agent service user has permission to run the chosen inference provider and `context.prompt.read` when using Context. For the optional reaction tool, grant `photon.react` to both the sender and the plugin service and include `windline-photon/photon_react` if Agent has a tool allowlist.
+
+### Migrate an existing route
+
+Upgrade Windline Agent and Photon together. Keep the current plugin service account, API key and session grants. Attach the verified sender to their actual Windline user as above. Remove `userId` from the route, keep `senderId` if you want to restrict the route to that sender, then validate and restart. Only enable `trusted` and `interactions` for a private owner chat.
+
+A route with an explicit `userId` still uses legacy login delegation and ignores sender principal attachments. It requires the service to have the mapped user's mint permission and effective grants. Remove any obsolete grants after migration. A route without `userId` never falls back to legacy login.
 
 ## Configure routes
 
-Add the following to the Windline home's `config.toml`. Here the first sender gets a new session per direct chat in the given Windline project. The second chat continues an existing session and can answer approvals.
+Add the following to the Windline home's `config.toml`. Here the first sender gets a new session per direct chat in the given Windline project. The second route connects a direct conversation to an existing session. Its attached owner can answer approvals.
 
 ```toml
 [windline-photon]
@@ -57,12 +65,9 @@ projectId = "pho_prj_REPLACE"
 
 [[windline-photon.routes]]
 senderId = "pho_usr_FIRST"
-userId = "chat-user"
 projectId = "WINDLINE_PROJECT_ID"
 
 [[windline-photon.routes]]
-senderId = "pho_usr_SECOND"
-userId = "chat-user"
 spaceId = "pho_spc_SECOND"
 sessionId = "WINDLINE_SESSION_ID"
 mode = "reply"
@@ -71,7 +76,7 @@ interactions = true
 toolUpdates = true
 ```
 
-The top-level `projectId` is Photon’s project. Each route needs exactly one Windline `projectId` or `sessionId`. A binding is keyed by Photon project, space and receiving agent. An exact space rule overrides sender-only matching for the entire space. Group conversations always require explicit space and sender IDs. Add one rule per permitted participant with the same target and mode.
+The top-level `projectId` is Photon’s project. Each route needs exactly one Windline `projectId` or `sessionId`. A binding is keyed by Photon project, space and receiving agent. An exact space rule overrides sender-only matching for the entire space. Omitting `senderId` accepts only attached humans in that direct space. Do not mix a space-only route and sender rules for the same space. Group conversations always require explicit space and sender IDs. Add one rule per permitted participant with the same target and mode.
 
 | Mode | Behavior |
 | --- | --- |
@@ -93,7 +98,7 @@ Start the runtime with `windline runtime` if it is not running. Send a new messa
 
 Replies use the original receiving agent and space. The plugin sends final assistant text and explicit file outputs, excluding reasoning, tool payloads and intermediate commentary. Messages with text, grouped content, attachments, voice or stickers are accepted when available. The incoming limit is ten files and 20 MiB combined. Reactions and typing events do not start turns. [Photon's sending rules](https://photon.codes/docs/beta/get-started/send-messages) vary by platform. Email replies can reach other recipients in the thread. Voice calls and channel provisioning are outside this plugin.
 
-Enable `toolUpdates` to send Windline tool names as work starts. With `interactions` enabled on a trusted owner DM, the plugin forwards approvals and questions for turns originating in that chat. Approval prompts can contain tool arguments. Use the exact ID from the prompt with `/approve ID`, `/deny ID`, `/answer ID TEXT` or `/choose ID OPTION`. An unrelated sender, another chat, or a stale ID cannot answer a prompt. The Windline UI can also answer. These commands are reserved.
+Enable `toolUpdates` to send Windline tool names as work starts. With `interactions` enabled on a trusted owner DM, the plugin forwards approvals and questions for turns originating in that chat. Approval prompts can contain tool arguments. Use the exact ID from the prompt with `/approve ID`, `/deny ID`, `/answer ID TEXT` or `/choose ID OPTION`. An unrelated sender, another chat, or a stale ID cannot answer a prompt. The Windline UI can also answer. When a chat cannot answer, Photon sends a waiting notice without tool arguments or approval commands. These notices apply to the originating turn. A child session has its own approval mode and interactions. These commands are reserved.
 
 The optional `photon_react` tool takes an `emoji` string. It targets only the incoming message for the current trusted owner turn. It cannot choose an arbitrary recipient. Reaction support depends on the channel.
 
