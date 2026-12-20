@@ -24,7 +24,7 @@
         "type": "array", "default": [],
         "items": {
           "type": "object", "additionalProperties": false,
-          "required": ["senderId", "userId"],
+          "anyOf": [{ "required": ["senderId"] }, { "required": ["spaceId"] }],
           "properties": {
             "senderId": { "type": "string", "pattern": "^pho_usr_[A-Za-z0-9_-]+$" },
             "spaceId": { "type": "string", "pattern": "^pho_spc_[A-Za-z0-9_-]+$" },

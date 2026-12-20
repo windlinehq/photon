@@ -1,7 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { ApiError, EventDecodeError, EventStreamError } from "@photon-ai/api";
 import type {
-  AgentScope, AgentInteractionEvent, AgentRunEndedEvent, AgentToolRunEvent, MessagePart,
+  AgentScope, AgentSessionAuth, AgentInteractionEvent, AgentRunEndedEvent, AgentToolRunEvent, MessagePart,
   PluginContext, Session, SignedDelegation,
 } from "@windline/sdk";
 import type { EventStreamItem } from "@photon-ai/api/2026-07-01";
@@ -26,6 +26,7 @@ function problem(error: unknown) {
 export class Bridge {
   readonly store: Store;
   private proofs = new Map<string, SignedDelegation>();
+  private notified = new Map<string, string>();
   private prompts = new Map<string, Prompt>();
   private listener?: Promise<void>;
   private timer?: ReturnType<typeof setInterval>;
@@ -37,11 +38,26 @@ export class Bridge {
     this.store = new Store(ctx.dataDir, api.projectId);
   }
 
-  private call<K extends keyof AgentScope>(method: K, ...args: Parameters<NonNullable<AgentScope[K]>>) {
-    return this.ctx.scope("agent@1").call(method, ...args) as ReturnType<NonNullable<AgentScope[K]>>;
+  private sender(a: Address, rule: Route) {
+    if (rule.userId) return rule.userId;
+    if (!/^pho_usr_[A-Za-z0-9_-]+$/.test(a.sender)) return;
+    const user = this.ctx.permissions.resolvePrincipal(`plugin:${this.ctx.name}:${a.sender}`);
+    return user && user !== "root" ? user : undefined;
   }
 
-  private auth(userId: string) {
+  private agent(a: Address, user: string) {
+    const rule = this.route(a);
+    if (!rule || this.sender(a, rule) !== user) throw new Error("Photon identity changed.");
+    const scope = this.ctx.scope("agent@1");
+    const handle = rule.userId ? scope : scope.as(a.sender);
+    const auth: AgentSessionAuth = rule.userId ? this.legacyAuth(user) : { principalUserId: user };
+    function call<K extends keyof AgentScope>(method: K, ...args: Parameters<NonNullable<AgentScope[K]>>) {
+      return handle.call(method, ...args) as ReturnType<NonNullable<AgentScope[K]>>;
+    }
+    return { call, auth };
+  }
+
+  private legacyAuth(userId: string) {
     const plugin = this.ctx.scopes.providers("agent@1")[0];
     let proof = this.proofs.get(userId);
     if (!proof || proof.expiresAt < Date.now() + 10000 || proof.plugin !== plugin) {
@@ -53,7 +69,7 @@ export class Bridge {
   }
 
   private route(a: Address) {
-    const exact = this.rules.find(r => r.senderId === a.sender && r.spaceId === a.space);
+    const exact = this.rules.find(r => r.spaceId === a.space && (r.senderId === a.sender || (!r.senderId && a.direct)));
     if (exact) return exact;
     if (a.direct && !this.rules.some(r => r.spaceId === a.space))
       return this.rules.find(r => r.senderId === a.sender && !r.spaceId);
@@ -61,43 +77,44 @@ export class Bridge {
 
   private outbound(b: Binding) {
     const rule = this.route(b.address);
-    if (!rule || rule.mode === "inbound" || rule.userId !== b.user || target(rule) !== b.target) return;
+    if (!rule || rule.mode === "inbound" || this.sender(b.address, rule) !== b.user || target(rule) !== b.target) return;
     if (this.store.get(b.address)?.session !== b.session) return;
     return rule;
   }
 
-  private async session(a: Address, rule: Route): Promise<Session | undefined> {
+  private async session(a: Address, rule: Route, user: string): Promise<Session | undefined> {
     const previous = this.store.get(a);
-    const auth = this.auth(rule.userId);
+    const { call, auth } = this.agent(a, user);
     const id = rule.sessionId ?? (previous?.target === target(rule) ? previous.session : undefined);
     if (id) {
-      const session = await this.call("getSession", id, auth);
+      const session = await call("getSession", id, auth);
       if (session && session.status === "active" && (!rule.projectId || rule.projectId === session.projectId)) return session;
       if (session || rule.sessionId) {
         this.ctx.log("Skipped a Photon message for a missing, moved or archived session.");
         return;
       }
     }
-    return this.call("createSession", {
+    return call("createSession", {
       projectId: rule.projectId!, title: "Photon · " + a.platform, approvalMode: "manual", ...auth,
     });
   }
 
-  private async command(text: string, a: Address, rule: Route) {
+  private async command(text: string, a: Address, rule: Route, user: string) {
     const match = /^\/(approve|deny|answer|choose)\b(?:\s+(\S+))?(?:\s+([\s\S]+))?$/i.exec(text.trim());
     if (!match) return false;
     const [, action, code, answer] = match;
     const prompt = this.prompts.get(code);
-    if (!prompt || !rule.interactions || !a.direct) return true;
+    if (!prompt || !rule.interactions || !rule.trusted || !a.direct || a.platform === "email") return true;
     const { binding: b, interaction: i } = prompt;
     if (a.space !== b.address.space || a.receiver !== b.address.receiver || a.sender !== b.address.sender ||
-        b.user !== rule.userId || !this.outbound(b) || Date.parse(i.expiresAt) <= Date.now()) return true;
+        b.user !== user || !this.outbound(b) || Date.parse(i.expiresAt) <= Date.now()) return true;
     const op = action.toLowerCase();
     const approval = op === "approve" || op === "deny";
     if (approval !== (i.kind === "approval") || (approval ? !!answer : !answer) ||
         (op === "choose" && !i.options?.some(o => o.id === answer))) return true;
-    await this.call("respondToInteraction", i.interactionId, {
-      sessionId: b.session, runId: i.runId, operationRef: i.operationRef, ...this.auth(b.user),
+    const { call, auth } = this.agent(a, user);
+    await call("respondToInteraction", i.interactionId, {
+      sessionId: b.session, runId: i.runId, operationRef: i.operationRef, ...auth,
       ...(approval ? { approved: op === "approve" } : op === "choose" ? { selectedOptionId: answer } : { text: answer }),
     });
     this.prompts.delete(code);
@@ -107,24 +124,28 @@ export class Bridge {
   private async receive(m: Incoming) {
     const rule = this.route(m);
     if (!rule) return;
+    const user = this.sender(m, rule);
+    if (!user) return;
     const { content, timestamp, handle, ...address } = m;
     const idempotencyKey = key(this.api.projectId, m.space, m.receiver, m.message);
     if (this.store.handled(idempotencyKey)) return;
     const parts = await this.api.parts(content);
     if (!parts.length) return;
-    if (parts.length === 1 && parts[0].type === "text" && await this.command(parts[0].text, address, rule)) return;
-    const session = await this.session(address, rule);
+    if (parts.length === 1 && parts[0].type === "text" && await this.command(parts[0].text, address, rule, user)) return;
+    const session = await this.session(address, rule, user);
     if (!session) return;
-    const owner = session.ownerUserId === rule.userId;
+    const owner = session.ownerUserId === user;
     if (rule.mode === "subscribe" && !owner) {
       this.ctx.log("Only the session owner can start Photon subscriptions.");
       return;
     }
-    const binding = { address, session: session.id, user: rule.userId, target: target(rule) };
+    const { call, auth } = this.agent(address, user);
+    const trusted = owner && m.direct && rule.trusted === true && m.platform !== "email";
+    const binding = { address, session: session.id, user, target: target(rule), trusted };
     this.store.save(binding);
-    const result = await this.call("sendMessage", {
-      sessionId: session.id, ...this.auth(rule.userId), parts, delivery: "queue",
-      untrusted: !(owner && m.direct && rule.trusted && m.platform !== "email"),
+    const result = await call("sendMessage", {
+      sessionId: session.id, ...auth, parts, delivery: "queue",
+      untrusted: !trusted,
       idempotencyKey,
       headers: { channel: "photon", platform: m.platform, sender: handle, senderId: m.sender,
         spaceId: m.space, messageId: m.message, receivedAt: timestamp },
@@ -173,9 +194,13 @@ export class Bridge {
   ended(event: AgentRunEndedEvent) {
     if (event.kind !== "turn") return;
     for (const [code, p] of this.prompts) if (p.interaction.runId === event.runId) this.prompts.delete(code);
-    for (const b of this.store.list(event.sessionId)) {
-      if (this.outbound(b)?.mode === "subscribe" && event.ownerUserId === b.user && event.caller !== "plugin:" + this.ctx.name)
-        this.store.enqueue(event.runId, { ...b, address: { ...b.address, message: "" } });
+    for (const [id, run] of this.notified) if (run === event.runId) this.notified.delete(id);
+    const plugin = "plugin:" + this.ctx.name;
+    if (event.caller !== plugin && !event.caller.startsWith(plugin + ":")) {
+      for (const b of this.store.list(event.sessionId)) {
+        if (this.outbound(b)?.mode === "subscribe" && event.ownerUserId === b.user)
+          this.store.enqueue(event.runId, { ...b, address: { ...b.address, message: "" } });
+      }
     }
     this.wake();
   }
@@ -198,10 +223,17 @@ export class Bridge {
   interaction(i: AgentInteractionEvent) {
     if (!i.runId || (i.kind !== "approval" && i.kind !== "question")) return;
     for (const b of this.store.pending(i.runId)) {
-      if (b.session !== i.sessionId || b.user !== i.ownerUserId || !b.address.message ||
-          !b.address.direct || b.address.platform === "email" || !this.outbound(b)?.interactions) continue;
+      const rule = this.outbound(b);
+      if (!rule || b.session !== i.sessionId || !b.address.message) continue;
       const code = i.interactionId;
-      if (this.prompts.has(code)) continue;
+      if (this.notified.has(code)) continue;
+      this.notified.set(code, i.runId);
+      if (!b.trusted || !rule.trusted || !rule.interactions || b.user !== i.ownerUserId ||
+          !b.address.direct || b.address.platform === "email") {
+        const text = i.kind === "approval" ? "Waiting for approval in Windline." : "Waiting for an answer in Windline.";
+        this.notice(this.api.send(b.address, { type: "text", format: "plain", text }, key(code, "waiting")));
+        continue;
+      }
       this.prompts.set(code, { binding: b, interaction: i });
       const choices = i.options?.map(o => o.id + " " + o.label).join("\n") ?? "";
       const commands = i.kind === "approval" ? "/approve " + code + " or /deny " + code
@@ -213,17 +245,18 @@ export class Bridge {
 
   async react(run: string, session: string, owner: string, callId: string, reaction: string, signal: AbortSignal) {
     const d = this.store.pending(run).find(b => b.session === session && b.user === owner && b.address.message);
-    if (!d || !this.outbound(d)?.trusted || !d.address.direct) throw new Error("No trusted Photon message.");
+    if (!d?.trusted || !this.outbound(d)?.trusted || !d.address.direct) throw new Error("No trusted Photon message.");
     await this.api.send(d.address, { type: "reaction", reaction, kind: "emoji" }, key(run, callId, "reaction"), signal);
   }
 
   // Walk backwards to the original input, keeping only the last assistant message and explicit files.
   private async response(d: Delivery, input?: string) {
+    const { call, auth } = this.agent(d.address, d.user);
     let beforeSeq = Number.MAX_SAFE_INTEGER;
     let text: string | undefined;
     const files: { messageId: string; file: FilePart }[] = [];
     while (true) {
-      const page = await this.call("getSessionMessages", d.session, { beforeSeq, limit: 100, ...this.auth(d.user) });
+      const page = await call("getSessionMessages", d.session, { beforeSeq, limit: 100, ...auth });
       if (!page.length) break;
       beforeSeq = page[0].seq;
       for (const m of page.reverse()) {
@@ -239,14 +272,14 @@ export class Bridge {
   private async deliver(d: Delivery) {
     const rule = this.outbound(d);
     if (!rule || (!d.address.message && rule.mode !== "subscribe")) return;
-    const auth = this.auth(d.user);
-    const session = await this.call("getSession", d.session, auth);
+    const { call, auth } = this.agent(d.address, d.user);
+    const session = await call("getSession", d.session, auth);
     if (!session || session.status !== "active" || (rule.projectId && session.projectId !== rule.projectId)) return;
-    const run = await this.call("getRun", d.run, auth);
+    const run = await call("getRun", d.run, auth);
     if (!run || run.sessionId !== d.session || run.kind !== "turn") return;
     if (!run.outcome) {
-      if (rule.interactions && run.status === "running") {
-        const state = await this.call("getSessionState", d.session, auth);
+      if (d.address.message && run.status === "running") {
+        const state = await call("getSessionState", d.session, auth);
         for (const prompt of state.interactions ?? []) if (prompt.runId === d.run) this.interaction(prompt);
       }
       return "waiting";
@@ -255,12 +288,16 @@ export class Bridge {
     const { text, files } = run.outcome === "completed" ? await this.response(d, run.messageId)
       : { text: run.outcome === "failed" ? "The Windline turn failed." : "The Windline turn was cancelled.", files: [] };
     const id = key(this.api.projectId, d.address.space, d.address.receiver, d.run);
-    for (const [index, chunk] of textChunks(text ?? "", d.address.platform).entries())
+    for (const [index, chunk] of textChunks(text ?? "", d.address.platform).entries()) {
+      if (!this.outbound(d)) return;
       await this.api.send(d.address, { type: "text", format: "plain", text: chunk }, key(id, "text", String(index)));
+    }
     for (const [index, {messageId, file}] of files.entries()) {
-      const data = await this.call("getMessageFile", d.session, messageId, file.blobId, this.auth(d.user));
+      const data = await call("getMessageFile", d.session, messageId, file.blobId, auth);
       if (!data) continue;
+      if (!this.outbound(d)) return;
       const attachmentId = await this.api.upload(data, key(id, "upload", String(index)));
+      if (!this.outbound(d)) return;
       await this.api.send(d.address, { type: "attachment", attachmentId }, key(id, "file", String(index)));
     }
   }

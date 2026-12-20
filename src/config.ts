@@ -1,9 +1,10 @@
 import type { ConfigRecord, PluginContext } from "@windline/sdk";
 
 export interface Route {
-  senderId: string;
+  senderId?: string;
   spaceId?: string;
-  userId: string;
+  /** Legacy routes only. New routes resolve the sender through Core. */
+  userId?: string;
   sessionId?: string;
   projectId?: string;
   mode?: "reply" | "subscribe" | "inbound";
@@ -18,6 +19,8 @@ export function routes(config: ConfigRecord) {
   const spaces = new Map<string, Route>();
   for (const r of rules) {
     if (!!r.sessionId === !!r.projectId) throw new Error("Specify one Windline sessionId or projectId per Photon route.");
+    if (!r.senderId && !r.spaceId) throw new Error("Specify a Photon spaceId or senderId.");
+    if (r.userId && !r.senderId) throw new Error("A legacy userId requires a senderId.");
     if (r.userId === "root") throw new Error("Map Photon users to non-root Windline accounts.");
     if ((r.sessionId || r.mode === "subscribe" || r.trusted) && !r.spaceId)
       throw new Error("Existing sessions, subscriptions and trusted routes require an exact spaceId.");
@@ -28,6 +31,7 @@ export function routes(config: ConfigRecord) {
     seen.add(key);
     if (!r.spaceId) continue;
     const other = spaces.get(r.spaceId);
+    if (other && (!other.senderId || !r.senderId)) throw new Error("Do not mix a space-only route with sender rules.");
     if (other && (other.projectId !== r.projectId || other.sessionId !== r.sessionId ||
         (other.mode ?? "reply") !== (r.mode ?? "reply")))
       throw new Error("Routes for one space must agree on the session, project and mode.");
