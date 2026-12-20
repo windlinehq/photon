@@ -88,8 +88,27 @@ export class Transport {
         const blob = await this.api.projects.downloadAttachment({ path }, opts);
         if (blob.size > remaining) throw new Error("Attachment exceeds limit.");
         remaining -= blob.size;
-        parts.push({ type: "file", data: Buffer.from(await blob.arrayBuffer()).toString("base64"),
-          mimeType: info.contentType, name: info.filename?.replace(/[\\/\x00-\x1f]/g, "_") });
+        let bytes = Buffer.from(await blob.arrayBuffer());
+        let mimeType = info.contentType;
+        let name = info.filename?.replace(/[\\/\x00-\x1f]/g, "_");
+        if (/^image\/hei[cf](?:;|$)/i.test(mimeType)) {
+          const { default: convert } = await import("heic-convert");
+          try {
+            bytes = Buffer.from(await convert({ buffer: bytes, format: "JPEG" }));
+          } catch {
+            parts.push({ type: "text", text: "[Could not convert HEIC image to JPEG]" });
+            continue;
+          }
+          const extra = Math.max(0, bytes.length - blob.size);
+          if (extra > remaining) {
+            parts.push({ type: "text", text: "[Oversized attachment omitted]" });
+            continue;
+          }
+          remaining -= extra;
+          mimeType = "image/jpeg";
+          if (name) name = name.replace(/\.hei[cf]$/i, "") + ".jpg";
+        }
+        parts.push({ type: "file", data: bytes.toString("base64"), mimeType, name });
       }
     }
     return parts;
