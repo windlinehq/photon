@@ -1,4 +1,5 @@
 import type { PluginRunInvocation } from "@windline/sdk";
+import type { Transport } from "./photon";
 
 interface PhotonCliDoc {
   readonly title: string;
@@ -36,7 +37,7 @@ export interface PhotonBindingRow {
 }
 
 export interface PhotonCliDeps {
-  recent(): Promise<unknown>;
+  recent: Transport["recent"];
   bindings(): PhotonBindingRow[] | undefined;
 }
 
@@ -66,25 +67,6 @@ function out(cli: PhotonCliHost | undefined, line: string): void {
 function err(cli: PhotonCliHost | undefined, line: string): void {
   if (cli) cli.io.err(line);
   else console.error(line);
-}
-
-function extractRecentRows(data: unknown): Array<[string, string, string, string]> | undefined {
-  const list = Array.isArray(data)
-    ? data
-    : data && typeof data === "object" && Array.isArray((data as { data?: unknown }).data)
-      ? (data as { data: unknown[] }).data
-      : undefined;
-  if (!list) return undefined;
-  return list.map((item) => {
-    const rec = (item && typeof item === "object" ? item : {}) as Record<string, unknown>;
-    const space = rec.space && typeof rec.space === "object" ? (rec.space as Record<string, unknown>).id : rec.spaceId;
-    const sender = rec.sentBy && typeof rec.sentBy === "object"
-      ? ((rec.sentBy as Record<string, unknown>).handle ?? (rec.sentBy as Record<string, unknown>).id)
-      : rec.senderId;
-    const content = rec.content && typeof rec.content === "object" ? (rec.content as Record<string, unknown>).text : "";
-    const text = typeof content === "string" ? content.slice(0, 60) : "";
-    return [String(rec.id ?? ""), String(space ?? ""), String(sender ?? ""), text];
-  });
 }
 
 export async function runPhotonCli(invocation: PluginRunInvocation, deps: PhotonCliDeps): Promise<number> {
@@ -150,13 +132,11 @@ export async function runPhotonCli(invocation: PluginRunInvocation, deps: Photon
         out(cli, JSON.stringify(data, null, 2));
         return 0;
       }
-      const rows = extractRecentRows(data);
-      if (!rows) {
-        out(cli, JSON.stringify(data, null, 2));
-      } else if (!rows.length) {
+      if (!data.length) {
         out(cli, cli.emptyHint("No recent Photon messages."));
       } else {
-        out(cli, cli.table(["ID", "Space", "Sender", "Text"], rows));
+        out(cli, cli.table(["Platform", "Kind", "Space", "Sender", "Receiver"],
+          data.map(row => [row.platform, row.kind, row.spaceId, row.senderId, row.receiverId ?? "-"])));
       }
       return 0;
     }

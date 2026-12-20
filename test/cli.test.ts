@@ -9,7 +9,7 @@ test("photon CLI supports Core-style interactive menu, help, bindings and recent
   const io = { out: (line: string) => out.push(line), err: (line: string) => err.push(line) };
   const deps = {
     async recent() {
-      return [{ id: "pho_msg_1", space: { id: "pho_spc_1" }, sentBy: { handle: "alice" }, content: { text: "hello" } }];
+      return [{ platform: "imessage" as const, kind: "direct" as const, spaceId: "pho_spc_1", senderId: "alice", receiverId: "pho_usr_2" }];
     },
     bindings() {
       return [{ sessionId: "sess_1", userId: "alice", spaceId: "pho_spc_1", receiverId: "pho_usr_2" }];
@@ -24,7 +24,10 @@ test("photon CLI supports Core-style interactive menu, help, bindings and recent
   // Non-TTY empty exits 2; recent and bindings print JSON
   expect(await runPhotonCli(invoke([]), deps)).toBe(2);
   expect(await runPhotonCli(invoke(["recent"]), deps)).toBe(0);
-  expect(JSON.parse(out.at(-1)!)[0].id).toBe("pho_msg_1");
+  expect(JSON.parse(out.at(-1)!)).toEqual(await deps.recent());
+  const terminal = { ...plain, ui: { ...plain.ui, color: true } };
+  expect(await runPhotonCli(invoke(["recent"], terminal), deps)).toBe(0);
+  expect(out.at(-1)).toMatch(/imessage +direct +pho_spc_1 +alice +pho_usr_2/);
   expect(await runPhotonCli(invoke(["bindings"]), deps)).toBe(0);
   expect(JSON.parse(out.at(-1)!)[0].sessionId).toBe("sess_1");
 
