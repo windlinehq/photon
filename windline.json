@@ -1,0 +1,43 @@
+{
+  "name": "windline-photon",
+  "shortname": "photon",
+  "displayName": "Photon",
+  "entry": "src/index.ts",
+  "provides": ["tools@1"],
+  "require": ["agent@1"],
+  "want": ["context@1", "secret@1"],
+  "hooks": ["agent@1:RunEnded", "agent@1:ToolRun", "agent@1:AgentInteraction", "agent@1:SessionDelete"],
+  "permissions": [
+    "context.decorators.write", "secret.plugin.windline-photon.read", "inference.run",
+    "agent.sessions.create", "photon.react", "config.plugins.windline-photon.read"
+  ],
+  "config": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "Photon",
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "enabled": { "type": "boolean", "default": false, "description": "Listen to Photon Beta after restart." },
+      "projectId": { "type": "string", "pattern": "^pho_prj_[A-Za-z0-9_-]+$", "description": "Photon project ID. Defaults to PHOTON_PROJECT_ID." },
+      "apiKeySecret": { "type": "string", "pattern": "^secret:[^: ]+(:[^: ]+)?$", "description": "secret:ID[:PROVIDER]. Defaults to PHOTON_API_KEY." },
+      "routes": {
+        "type": "array", "default": [],
+        "items": {
+          "type": "object", "additionalProperties": false,
+          "required": ["senderId", "userId"],
+          "properties": {
+            "senderId": { "type": "string", "pattern": "^pho_usr_[A-Za-z0-9_-]+$" },
+            "spaceId": { "type": "string", "pattern": "^pho_spc_[A-Za-z0-9_-]+$" },
+            "userId": { "type": "string", "pattern": "\\S" },
+            "sessionId": { "type": "string", "pattern": "\\S" },
+            "projectId": { "type": "string", "pattern": "\\S" },
+            "mode": { "type": "string", "enum": ["reply", "subscribe", "inbound"] },
+            "trusted": { "type": "boolean" },
+            "toolUpdates": { "type": "boolean" },
+            "interactions": { "type": "boolean" }
+          }
+        }
+      }
+    }
+  }
+}
