@@ -2,10 +2,11 @@ import { expect, test } from "bun:test";
 import { mkdir, mkdtempDisposable, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { startCore } from "@windline/core";
+import { createPluginCliHost, startCore } from "@windline/core";
 import type { AgentScope, InferenceRunRequest, InferenceScopeProvider, PluginContext, PluginDefinition } from "@windline/sdk";
 import { plugin } from "../src";
 import { Transport } from "../src/photon";
+import { Store } from "../src/store";
 import manifest from "../windline.json";
 
 const projectId = "pho_prj_" + "1".repeat(26);
@@ -196,6 +197,159 @@ routes = [{ spaceId = "${space}", ${sessionId ? `sessionId = "${sessionId}"` : `
         expect(logs.some(line => line.includes("Photon progress or interaction notification failed."))).toBe(true);
       }
     } finally { await core.stop(); }
+  } finally {
+    if (old === undefined) delete process.env.PHOTON_API_KEY;
+    else process.env.PHOTON_API_KEY = old;
+    await server.stop(true);
+  }
+}, 15000);
+
+test("cliInvocation prevents Photon from subscribing even when argv[2] is not 'plugin', while preserving bindings, recent, session cleanup, and runtime listening", async () => {
+  expect(process.argv[2]).not.toBe("plugin");
+  await using temp = await mkdtempDisposable(join(tmpdir(), "photon-cli-lifecycle-"));
+  const home = temp.path;
+  const plugins = join(home, "plugins");
+  const fixture = join(plugins, "fixture");
+  await mkdir(fixture, { recursive: true });
+  for (const name of ["agent", "context"]) await symlink(resolve(import.meta.dir, "../../" + name), join(plugins, "windline-" + name));
+  await writeFile(join(fixture, "windline.json"), JSON.stringify({
+    name: "fixture", entry: "index.js", provides: ["inference@1"], want: ["agent@1"],
+  }));
+  const inference: InferenceScopeProvider = {
+    getCapabilities: () => ({
+      provider: "fixture", label: "Fixture", supportsTools: true, supportsStreaming: true,
+      supportsStructuredOutput: false, supportsImages: false, canDisableNativeTools: true,
+      nativeToolsDisabled: true, unmediatedNativeTools: [], triggersOwnCompaction: false, exposesCompactionBoundary: false,
+    }),
+    listModels: () => [{ provider: "fixture", id: "model", label: "model", supportsTools: true }],
+    async run() { return { reason: "stop", text: "ok" }; },
+  };
+  let ctx!: PluginContext;
+  const entry = join(fixture, "index.js");
+  await writeFile(entry, "export default {};");
+  Object.assign((await import(entry)).default, {
+    init(context) { ctx = context; }, scopes: { "inference@1": inference },
+  } satisfies PluginDefinition);
+
+  const wsStarts: number[] = [];
+  let recentCalls = 0;
+  const server = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    fetch(req, srv) {
+      if (srv.upgrade(req)) return;
+      const url = new URL(req.url);
+      if (req.method === "GET" && url.pathname.includes("/messages")) {
+        recentCalls++;
+        return Response.json({ items: [event(1, "hello").data.object], hasMore: false, nextCursor: null });
+      }
+      return new Response("not found", { status: 404 });
+    },
+    websocket: {
+      open(ws) { ws.send('0{"pingInterval":25000,"pingTimeout":20000}'); },
+      message(ws, raw) {
+        const packet = String(raw);
+        if (packet === "40") ws.send("40");
+        if (!packet.startsWith("421[")) return;
+        const [, { startSeq }] = JSON.parse(packet.slice(3));
+        wsStarts.push(startSeq);
+        ws.send("431" + JSON.stringify([{ ok: true, startSeq: startSeq || 1, apiVersion }]));
+      },
+    },
+  });
+
+  const dir = join(plugins, manifest.name);
+  await mkdir(dir);
+  await writeFile(join(dir, "windline.json"), JSON.stringify({ ...manifest, entry: "index.js" }));
+  const file = join(dir, "index.js");
+  await writeFile(file, "export default {};");
+  Object.assign((await import(file)).default, plugin((id, _, signal) =>
+    new Transport(id, "fixture-key", signal, server.url.origin)));
+
+  const call = <K extends keyof AgentScope>(method: K, ...args: Parameters<NonNullable<AgentScope[K]>>) =>
+    ctx.scope("agent@1").call(method, ...args) as ReturnType<NonNullable<AgentScope[K]>>;
+  const old = process.env.PHOTON_API_KEY;
+  process.env.PHOTON_API_KEY = "fixture-key";
+  try {
+    // Bootstrap project, session, and a saved Photon binding.
+    let sessionId!: string;
+    let projectIdTarget!: string;
+    const bootstrap = await startCore({ home, log() {}, cliInvocation: true });
+    try {
+      const p = bootstrap.permissions;
+      p.attachPrincipal("plugin:windline-agent", "root");
+      const service = p.createUser("photon-service");
+      p.attachPrincipal("plugin:windline-photon", service.id);
+      p.grantUserPermission(service.id, "context.decorators.write");
+      const rootToken = bootstrap.getRootCliToken();
+      const { delegation } = ctx.tokens.signDelegation({ token: rootToken, plugin: "windline-agent" });
+      projectIdTarget = (await call("createProject", {
+        name: "Test", workspaceDir: home, delegation, defaultModel: { provider: "fixture", model: "model" },
+      })).id;
+      sessionId = (await call("createSession", { projectId: projectIdTarget, delegation })).id;
+    } finally {
+      await bootstrap.stop();
+    }
+
+    const store = new Store(join(home, "data", manifest.name), projectId);
+    try {
+      store.save({
+        address: { space, receiver, sender: human, platform: "imessage", direct: true, message: "pho_msg_1" },
+        session: sessionId, user: "root", target: "session:" + sessionId, trusted: false,
+      });
+    } finally {
+      store.close();
+    }
+
+    await writeFile(join(home, "config.toml"), `[windline-photon]
+enabled = true
+projectId = "${projectId}"
+routes = [{ spaceId = "${space}", sessionId = "${sessionId}" }]
+`);
+
+    // 1. CLI invocation: must not subscribe even though process.argv[2] !== "plugin",
+    //    while bindings, recent, and SessionDelete cleanup all work.
+    const cliCore = await startCore({ home, log() {}, cliInvocation: true });
+    try {
+      expect(cliCore.rejected).toEqual([]);
+      await Bun.sleep(250);
+      expect(wsStarts).toEqual([]);
+
+      const out: string[] = [];
+      const err: string[] = [];
+      const cli = createPluginCliHost({
+        interactive: false,
+        io: { out: (line) => out.push(line), err: (line) => err.push(line) },
+      });
+      expect(await cliCore.runPlugin(manifest.name, ["bindings", "--json"], cli)).toBe(0);
+      expect(JSON.parse(out.at(-1)!)).toEqual([
+        { sessionId, userId: "root", spaceId: space, receiverId: receiver },
+      ]);
+      expect(await cliCore.runPlugin(manifest.name, ["recent", "--json"], cli)).toBe(0);
+      expect(recentCalls).toBe(1);
+      expect(JSON.parse(out.at(-1)!)).toEqual([
+        { platform: "imessage", spaceId: space, kind: "direct", senderId: human, receiverId: receiver },
+      ]);
+
+      const rootToken = cliCore.getRootCliToken();
+      const { delegation } = ctx.tokens.signDelegation({ token: rootToken, plugin: "windline-agent" });
+      await call("deleteSession", sessionId, { delegation });
+      expect(await cliCore.runPlugin(manifest.name, ["bindings", "--json"], cli)).toBe(0);
+      expect(JSON.parse(out.at(-1)!)).toEqual([]);
+      expect(err).toEqual([]);
+      expect(wsStarts).toEqual([]);
+    } finally {
+      await cliCore.stop();
+    }
+
+    // 2. Runtime start (without cliInvocation) connects and subscribes normally.
+    const runtimeCore = await startCore({ home, log() {} });
+    try {
+      expect(runtimeCore.rejected).toEqual([]);
+      for (let i = 0; i < 100 && wsStarts.length === 0; i++) await Bun.sleep(25);
+      expect(wsStarts.length).toBeGreaterThanOrEqual(1);
+    } finally {
+      await runtimeCore.stop();
+    }
   } finally {
     if (old === undefined) delete process.env.PHOTON_API_KEY;
     else process.env.PHOTON_API_KEY = old;

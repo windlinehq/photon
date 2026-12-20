@@ -29,9 +29,12 @@ function error(errorCode: NonNullable<ToolResult["errorCode"]>, text: string): T
   return { isError: true, errorCode, content: [{ type: "text", text }] };
 }
 
+type CliAwarePluginContext = PluginContext & { readonly cliInvocation?: boolean };
+
 export function plugin(transport = (project: string, token: string, signal: AbortSignal) => new Transport(project, token, signal)) {
   let bridge: Bridge | undefined;
   let ctx: PluginContext;
+  let listening = false;
   const runs = new Map<string, ToolRunRecord>();
   const active = new Map<string, AbortController>();
   const agent = () => "plugin:" + ctx.scopes.providers("agent@1")[0];
@@ -99,13 +102,13 @@ export function plugin(transport = (project: string, token: string, signal: Abor
     editableFields: TOOLS_EDITABLE_FIELDS,
     hooks: {
       "agent@1:RunEnded": { end({ envelope }) {
-        if (bridge && envelope.emitter === agent()) bridge.ended(envelope.data as AgentRunEndedEvent);
+        if (bridge && listening && envelope.emitter === agent()) bridge.ended(envelope.data as AgentRunEndedEvent);
       } },
       "agent@1:ToolRun": { pre(envelope) {
-        if (bridge && envelope.emitter === agent()) bridge.tool(envelope.data as AgentToolRunEvent);
+        if (bridge && listening && envelope.emitter === agent()) bridge.tool(envelope.data as AgentToolRunEvent);
       } },
       "agent@1:AgentInteraction": { end({ envelope }) {
-        if (bridge && envelope.emitter === agent()) bridge.interaction(envelope.data as AgentInteractionEvent);
+        if (bridge && listening && envelope.emitter === agent()) bridge.interaction(envelope.data as AgentInteractionEvent);
       } },
       "agent@1:SessionDelete": { end({ envelope, result, cancelled, runError }) {
         if (bridge && !cancelled && !runError && envelope.emitter === agent() && (result as {deleted?: boolean})?.deleted)
@@ -114,6 +117,7 @@ export function plugin(transport = (project: string, token: string, signal: Abor
     },
     async init(context) {
       ctx = context;
+      listening = false;
       const config = ctx.config.get();
       if (!config.enabled) return;
       const rules = routes(config);
@@ -123,8 +127,13 @@ export function plugin(transport = (project: string, token: string, signal: Abor
         await ctx.scope("context@1").call("addDecorator", decorator);
       const controller = new AbortController();
       bridge = new Bridge(ctx, rules, transport(projectId, key, controller.signal), controller);
-      // The Core CLI starts every plugin even for one-shot commands in another plugin.
-      if (process.argv[2] !== "plugin") bridge.start();
+      const cliInvocation = (context as CliAwarePluginContext).cliInvocation;
+      // Fall back to argv[2] only on older Core hosts that do not set cliInvocation.
+      const isCli = cliInvocation ?? process.argv[2] === "plugin";
+      if (!isCli) {
+        listening = true;
+        bridge.start();
+      }
     },
     async run(invocation) {
       return runPhotonCli(invocation, {
@@ -145,6 +154,7 @@ export function plugin(transport = (project: string, token: string, signal: Abor
     async unload() {
       const current = bridge;
       bridge = undefined;
+      listening = false;
       for (const controller of active.values()) controller.abort();
       await current?.close();
       runs.clear();

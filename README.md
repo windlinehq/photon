@@ -29,7 +29,9 @@ windline plugin agent session list --json
 Run `windline plugin photon --help` for CLI usage or `windline plugin photon`
 with no arguments on a TTY for an interactive menu. Both `recent` and `bindings`
 accept `--json` and print plain JSON when stdout is redirected. `bindings`
-requires `enabled = true` in `[windline-photon]`.
+requires `enabled = true` in `[windline-photon]`. CLI invocations skip starting
+the Photon event stream and outbound delivery loop so they do not duplicate a
+running runtime.
 
 `recent` lists IDs and platform information for the last 20 received messages. Verify the sender through a known conversation before mapping an identity. The IDs in the examples below are placeholders.
 
