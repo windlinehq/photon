@@ -2,6 +2,7 @@ import { TOOLS_EDITABLE_FIELDS, type AgentInteractionEvent, type AgentRunEndedEv
   type AgentToolRunEvent, type MessageDecoratorInput, type PluginContext, type PluginDefinition,
   type ToolResult, type ToolRunRecord, type ToolSpec, type ToolsScopeProvider } from "@windline/sdk";
 import { Bridge } from "./bridge";
+import { runPhotonCli } from "./cli";
 import { credentials, routes } from "./config";
 import { Transport } from "./photon";
 
@@ -125,21 +126,21 @@ export function plugin(transport = (project: string, token: string, signal: Abor
       // The Core CLI starts every plugin even for one-shot commands in another plugin.
       if (process.argv[2] !== "plugin") bridge.start();
     },
-    async run({ args }) {
-      if (args.length === 1 && args[0] === "recent") {
-        const { projectId, key } = await credentials(ctx);
-        const api = transport(projectId, key, AbortSignal.timeout(20000));
-        try { console.log(JSON.stringify(await api.recent(), null, 2)); }
-        catch { throw new Error("Cannot list Photon messages. Check the project ID and project:read access."); }
-        return;
-      }
-      if (args.length === 1 && args[0] === "bindings" && bridge) {
-        console.log(JSON.stringify(bridge.store.list().map(({ session, user, address }) => ({
-          sessionId: session, userId: user, spaceId: address.space, receiverId: address.receiver,
-        })), null, 2));
-        return;
-      }
-      throw new Error("Usage: windline plugin photon recent | bindings (enabled only)");
+    async run(invocation) {
+      return runPhotonCli(invocation, {
+        async recent() {
+          const { projectId, key } = await credentials(ctx);
+          const api = transport(projectId, key, AbortSignal.timeout(20000));
+          try { return await api.recent(); }
+          catch { throw new Error("Cannot list Photon messages. Check the project ID and project:read access."); }
+        },
+        bindings() {
+          if (!bridge) return undefined;
+          return bridge.store.list().map(({ session, user, address }) => ({
+            sessionId: session, userId: user, spaceId: address.space, receiverId: address.receiver,
+          }));
+        },
+      });
     },
     async unload() {
       const current = bridge;
