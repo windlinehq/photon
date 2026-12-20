@@ -21,11 +21,17 @@ Find the Photon sender and space IDs and the target Windline project or session.
 
 ```sh
 windline plugin photon recent
+windline plugin photon bindings
 windline plugin agent project list --json
 windline plugin agent session list --json
 ```
 
-The first command lists IDs and platform information for the last 20 received messages. Verify the sender through a known conversation before mapping an identity. The IDs in the examples below are placeholders.
+Run `windline plugin photon --help` for CLI usage or `windline plugin photon`
+with no arguments on a TTY for an interactive menu. Both `recent` and `bindings`
+accept `--json` and print plain JSON when stdout is redirected. `bindings`
+requires `enabled = true` in `[windline-photon]`.
+
+`recent` lists IDs and platform information for the last 20 received messages. Verify the sender through a known conversation before mapping an identity. The IDs in the examples below are placeholders.
 
 ## Authorize a sender
 
@@ -104,7 +110,7 @@ The optional `photon_react` tool takes an `emoji` string. It targets only the in
 
 ## Reliability and development
 
-The private plugin database stores message identifiers, bindings, outstanding run IDs and a cursor per project. Agent stores transcripts and attachments. Reconnects resume from the last processed sequence within Photon’s replay window. An invalid event or processing error can delay later messages until resolved. A cursor of zero starts at the live edge. Pending replies survive restarts and retry up to ten times with stable Photon idempotency keys. The plugin tracks API acceptance, not subsequent carrier delivery. Progress notices and prompts are best effort.
+The private plugin database stores message identifiers, bindings, outstanding run IDs and a cursor per project. Agent stores transcripts and attachments. Reconnects resume from the last processed sequence within Photon’s replay window. An invalid event or processing error can delay later messages until resolved. A cursor of zero starts at the live edge. Pending replies survive restarts and retry up to ten times with stable Photon idempotency keys. The plugin tracks API acceptance, not subsequent carrier delivery. Approval, question and waiting notices retry transient send failures with bounded exponential backoff (up to 6 attempts, 2s to 30s) during session-state polling, reusing stable Photon idempotency keys and avoiding duplicate in-flight sends. Stale notices are cancelled or pruned once answered, expired, ended or detached. Notice retry state is kept in memory only (not persisted across restarts), retries stop after 6 failed attempts or when the turn ends, and `toolUpdates` progress notices remain best effort without retry.
 
 For development, keep Core, Agent and Context in sibling checkouts. Build Core's SDK first. The tests use isolated Windline homes, a local Photon simulator and a fixture inference provider.
 
