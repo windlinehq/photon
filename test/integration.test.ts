@@ -57,7 +57,7 @@ test.each(["new", "retry", "existing"] as const)("nested Photon principal with %
         if (result.isError) throw new Error("Reaction failed");
       }
       options?.onEvent?.({ type: "reasoning_delta", text: "private" });
-      return { reason: "stop", text: "reply " + requests.length };
+      return { reason: "stop", text: requests.length === 1 ? "**bold** *italic* ~~removed~~" : "reply 2" };
     },
   };
   let ctx!: PluginContext;
@@ -186,7 +186,11 @@ routes = [{ spaceId = "${space}", ${sessionId ? `sessionId = "${sessionId}"` : `
         spaceId: space, senderId: receiver, parentMessageId: "pho_msg_3",
         content: {type:"reaction", kind:"emoji", reaction:"\u{1F44D}"},
       });
-      for (const text of ["reply 1","Using photon_react","reply 2"])
+      expect(messages).toContainEqual({
+        spaceId: space, senderId: receiver,
+        content: {type:"text", format:"markdown", text:"**bold** *italic* ~~removed~~"},
+      });
+      for (const text of ["Using photon_react","reply 2"])
         expect(messages).toContainEqual({spaceId: space, senderId: receiver, content: {type:"text",format:"plain",text}});
       expect(JSON.stringify(messages)).not.toContain("private");
       expect(keys.every(Boolean)).toBe(true);

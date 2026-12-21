@@ -402,7 +402,10 @@ export class Bridge {
     const id = key(this.api.projectId, d.address.space, d.address.receiver, d.run);
     for (const [index, chunk] of textChunks(text ?? "", d.address.platform).entries()) {
       if (!this.outbound(d)) return;
-      await this.api.send(d.address, { type: "text", format: "plain", text: chunk }, key(id, "text", String(index)));
+      // Photon parses emphasis and strikethrough. Don't activate deprecated Markdown mentions.
+      const format = d.address.platform === "imessage" && /[*_]|~~/.test(chunk) && !/\]\(mention:/i.test(chunk)
+        ? "markdown" : "plain";
+      await this.api.send(d.address, { type: "text", format, text: chunk }, key(id, "text", String(index)));
     }
     for (const [index, {messageId, file}] of files.entries()) {
       const data = await call("getMessageFile", d.session, messageId, file.blobId, auth);
