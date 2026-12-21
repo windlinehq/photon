@@ -69,6 +69,7 @@ Add the following to the Windline home's `config.toml`. Here the first sender ge
 ```toml
 [windline-photon]
 enabled = true
+xmlMode = false
 projectId = "pho_prj_REPLACE"
 
 [[windline-photon.routes]]
@@ -83,6 +84,10 @@ trusted = true
 interactions = true
 toolUpdates = true
 ```
+
+To enable XML Mode, set `xmlMode = true` under `[windline-photon]`, enable Context, grant `windline permission grant photon-service context.entries.write`, and restart the runtime. Sessions with an active outgoing iMessage binding get a static guide to formatting, effects and mentions. The guide tells the model to use XML only for iMessage replies.
+
+Photon sends those replies as XML. Replies longer than 3,500 characters go out as plain text, including any tags, to avoid splitting XML across messages. Status notices stay plain. With XML Mode off, iMessage replies use Markdown for emphasis and strikethrough.
 
 The top-level `projectId` is Photon’s project. Each route needs exactly one Windline `projectId` or `sessionId`. A binding is keyed by Photon project, space and receiving agent. An exact space rule overrides sender-only matching for the entire space. Omitting `senderId` accepts only attached humans in that direct space. Do not mix a space-only route and sender rules for the same space. Group conversations always require explicit space and sender IDs. Add one rule per permitted participant with the same target and mode.
 

@@ -8,7 +8,7 @@
   "want": ["context@1", "secret@1"],
   "hooks": ["agent@1:RunEnded", "agent@1:ToolRun", "agent@1:AgentInteraction", "agent@1:SessionDelete"],
   "permissions": [
-    "context.decorators.write", "secret.plugin.windline-photon.read", "inference.run",
+    "context.decorators.write", "context.entries.write", "secret.plugin.windline-photon.read", "inference.run",
     "agent.sessions.create", "photon.react", "config.plugins.windline-photon.read"
   ],
   "config": {
@@ -18,6 +18,7 @@
     "additionalProperties": false,
     "properties": {
       "enabled": { "type": "boolean", "default": false, "description": "Listen to Photon Beta after restart." },
+      "xmlMode": { "title": "XML Mode", "type": "boolean", "default": false, "description": "Teach the model iMessage XML and send iMessage replies as XML after restart." },
       "projectId": { "type": "string", "pattern": "^pho_prj_[A-Za-z0-9_-]+$", "description": "Photon project ID. Defaults to PHOTON_PROJECT_ID." },
       "apiKeySecret": { "type": "string", "pattern": "^secret:[^: ]+(:[^: ]+)?$", "description": "secret:ID[:PROVIDER]. Defaults to PHOTON_API_KEY." },
       "routes": {

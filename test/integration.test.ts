@@ -40,6 +40,8 @@ test.each(["new", "retry", "existing"] as const)("nested Photon principal with %
   await writeFile(join(fixture, "windline.json"), JSON.stringify({
     name: "fixture", entry: "index.js", provides: ["inference@1"], want: ["agent@1"],
   }));
+  const xmlMode = target === "existing";
+  const firstReply = xmlMode ? '<effect name="big"><b>Ready</b></effect>' : "**bold** *italic* ~~removed~~";
   const requests: InferenceRunRequest[] = [];
   const inference: InferenceScopeProvider = {
     getCapabilities: () => ({
@@ -57,7 +59,7 @@ test.each(["new", "retry", "existing"] as const)("nested Photon principal with %
         if (result.isError) throw new Error("Reaction failed");
       }
       options?.onEvent?.({ type: "reasoning_delta", text: "private" });
-      return { reason: "stop", text: requests.length === 1 ? "**bold** *italic* ~~removed~~" : "reply 2" };
+      return { reason: "stop", text: requests.length === 1 ? firstReply : "reply 2" };
     },
   };
   let ctx!: PluginContext;
@@ -87,6 +89,7 @@ test.each(["new", "retry", "existing"] as const)("nested Photon principal with %
     p.attachPrincipal("plugin:windline-photon:" + human, owner.id);
     expect(p.check({principal:"plugin:windline-photon", permission:p.mintTokenNode(owner.id)}).allowed).toBe(false);
     p.grantUserPermission(service.id, "context.decorators.write");
+    if (xmlMode) p.grantUserPermission(service.id, "context.entries.write");
     const { token } = bootstrap.tokens.mint({ userId: owner.id });
     const { delegation } = ctx.tokens.signDelegation({ token, plugin: "windline-agent" });
     project = (await call("createProject", {
@@ -155,6 +158,7 @@ test.each(["new", "retry", "existing"] as const)("nested Photon principal with %
     new Transport(id, "fixture-key", signal, server.url.origin)));
   await writeFile(join(home, "config.toml"), `[windline-photon]
 enabled = true
+xmlMode = ${xmlMode}
 projectId = "${projectId}"
 routes = [{ spaceId = "${space}", ${sessionId ? `sessionId = "${sessionId}"` : `projectId = "${project}"`}, trusted = true, interactions = true, toolUpdates = true }]
 `);
@@ -169,6 +173,7 @@ routes = [{ spaceId = "${space}", ${sessionId ? `sessionId = "${sessionId}"` : `
       expect(starts, logs.join("\n")).toEqual([0, 22]);
       expect(auth.every(h => h === "Bearer fixture-key")).toBe(true);
       expect(requests, logs.join("\n")).toHaveLength(2);
+      expect(requests[0].systemPrompt?.includes("iMessage XML fragment") ?? false).toBe(xmlMode);
       expect(requests[0].ownerUserId).toBe("owner");
       expect(requests[0].handoff?.sessionId).toBe(requests[1].handoff?.sessionId);
       expect(JSON.stringify(requests[0].handoff?.entries)).toContain("Photon message");
@@ -188,10 +193,12 @@ routes = [{ spaceId = "${space}", ${sessionId ? `sessionId = "${sessionId}"` : `
       });
       expect(messages).toContainEqual({
         spaceId: space, senderId: receiver,
-        content: {type:"text", format:"markdown", text:"**bold** *italic* ~~removed~~"},
+        content: {type:"text", format:xmlMode ? "xml" : "markdown", text:firstReply},
       });
-      for (const text of ["Using photon_react","reply 2"])
-        expect(messages).toContainEqual({spaceId: space, senderId: receiver, content: {type:"text",format:"plain",text}});
+      expect(messages).toContainEqual({spaceId: space, senderId: receiver,
+        content: {type:"text",format:"plain",text:"Using photon_react"}});
+      expect(messages).toContainEqual({spaceId: space, senderId: receiver,
+        content: {type:"text",format:xmlMode ? "xml" : "plain",text:"reply 2"}});
       expect(JSON.stringify(messages)).not.toContain("private");
       expect(keys.every(Boolean)).toBe(true);
       expect(new Set(keys).size).toBe(expected);

@@ -1,10 +1,15 @@
 import { TOOLS_EDITABLE_FIELDS, type AgentInteractionEvent, type AgentRunEndedEvent, type AgentSessionDeleteEvent,
-  type AgentToolRunEvent, type MessageDecoratorInput, type PluginContext, type PluginDefinition,
+  type AgentToolRunEvent, type ContextPullRequest, type MessageDecoratorInput, type PluginContext, type PluginDefinition,
   type ToolResult, type ToolRunRecord, type ToolSpec, type ToolsScopeProvider } from "@windline/sdk";
 import { Bridge } from "./bridge";
 import { runPhotonCli } from "./cli";
 import { credentials, routes } from "./config";
 import { Transport } from "./photon";
+
+const imessageGuide = `For replies to Photon iMessage messages (platform: imessage), write the final answer as an iMessage XML fragment, not Markdown. Do not wrap it in a root element or code fence. Keep it within 3,500 characters.
+Use ordinary text with optional <b>bold</b>, <i>italic</i>, <u>underline</u>, <s>strikethrough</s> or <effect name="big">animated text</effect>. Effects: big, bloom, explode, jitter, nod, ripple, shake, small. Never nest effects.
+Mention only a known participant other than the sending line with <mention user="USER_ID">Name</mention> or <mention handle="PHONE_OR_EMAIL">Name</mention>. Never invent identifiers.
+Use actual newlines, not <br>. Escape literal & as &amp; and < as &lt;. Close all tags innermost first. Do not use other tags. For other channels use their normal formatting.`;
 
 const decorator: MessageDecoratorInput = {
   id: "windline-photon.sender", priority: 10, channels: ["photon"],
@@ -121,10 +126,16 @@ export function plugin(transport = (project: string, token: string, signal: Abor
       const rules = routes(config);
       if (!rules.length) throw new Error("Configure at least one Photon route.");
       const { projectId, key } = await credentials(ctx);
+      const xmlMode = config.xmlMode === true;
+      if (xmlMode && !ctx.scopes.providers("context@1").length) throw new Error("Photon XML Mode requires Context.");
       if (ctx.scopes.providers("context@1").length)
         await ctx.scope("context@1").call("addDecorator", decorator);
       const controller = new AbortController();
-      bridge = new Bridge(ctx, rules, transport(projectId, key, controller.signal), controller);
+      bridge = new Bridge(ctx, rules, transport(projectId, key, controller.signal), controller, xmlMode);
+      if (xmlMode) await ctx.scope("context@1").call("addEntry", {
+        id: "windline-photon.imessage", priority: 50, cacheHint: "static",
+        render: ({ sessionId }: ContextPullRequest) => bridge?.hasIMessageBinding(sessionId) ? imessageGuide : null,
+      });
       const cliInvocation = context.cliInvocation;
       // Fall back to argv[2] only on older Core hosts that do not set cliInvocation.
       const isCli = cliInvocation ?? process.argv[2] === "plugin";

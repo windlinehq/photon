@@ -48,7 +48,7 @@ export class Bridge {
   private notices = new Set<Promise<void>>();
 
   constructor(private ctx: PluginContext, private rules: Route[], private api: Transport,
-    private controller: AbortController) {
+    private controller: AbortController, private xmlMode = false) {
     this.store = new Store(ctx.dataDir, api.projectId);
   }
 
@@ -94,6 +94,10 @@ export class Bridge {
     if (!rule || rule.mode === "inbound" || this.sender(b.address, rule) !== b.user || target(rule) !== b.target) return;
     if (this.store.get(b.address)?.session !== b.session) return;
     return rule;
+  }
+
+  hasIMessageBinding(session: string) {
+    return this.store.list(session).some(b => b.address.platform === "imessage" && this.outbound(b));
   }
 
   private async session(a: Address, rule: Route, user: string): Promise<Session | undefined> {
@@ -400,11 +404,17 @@ export class Bridge {
     const { text, files } = run.outcome === "completed" ? await this.response(d, run.messageId)
       : { text: run.outcome === "failed" ? "The Windline turn failed." : "The Windline turn was cancelled.", files: [] };
     const id = key(this.api.projectId, d.address.space, d.address.receiver, d.run);
-    for (const [index, chunk] of textChunks(text ?? "", d.address.platform).entries()) {
+    const chunks = textChunks(text ?? "", d.address.platform);
+    const imessage = d.address.platform === "imessage" && run.outcome === "completed";
+    for (const [index, chunk] of chunks.entries()) {
       if (!this.outbound(d)) return;
-      // Photon parses emphasis and strikethrough. Don't activate deprecated Markdown mentions.
-      const format = d.address.platform === "imessage" && /[*_]|~~/.test(chunk) && !/\]\(mention:/i.test(chunk)
-        ? "markdown" : "plain";
+      let format: "plain" | "markdown" | "xml" = "plain";
+      if (imessage && this.xmlMode) {
+        // A chunk boundary can split a tag or entity, so send oversized replies literally.
+        if (chunks.length === 1) format = "xml";
+      } else if (imessage && /[*_]|~~/.test(chunk) && !/\]\(mention:/i.test(chunk)) {
+        format = "markdown";
+      }
       await this.api.send(d.address, { type: "text", format, text: chunk }, key(id, "text", String(index)));
     }
     for (const [index, {messageId, file}] of files.entries()) {
