@@ -6,7 +6,7 @@ The plugin uses `@photon-ai/api` with API date `2026-07-01`. It opens an outboun
 
 ## Install
 
-Use Bun, Windline Core, Windline Agent with SDK 0.5.0 sender principal support, and an inference provider. Install Windline Context for sender and timestamp decorations. Configure a working project or Agent default model first.
+Use Bun, Windline Core, Windline Agent with sender principal support (introduced in SDK 0.5.0), and an inference provider. Photon itself is pinned to `@windline/sdk` 0.5.1. Install Windline Context for sender and timestamp decorations. Configure a working project or Agent default model first.
 
 From the plugin checkout, install a snapshot into your Windline home.
 
@@ -114,7 +114,7 @@ The optional `photon_react` tool takes an `emoji` string. It targets only the in
 
 The private plugin database stores message identifiers, bindings, outstanding run IDs and a cursor per project. Agent stores transcripts and attachments. Reconnects resume from the last processed sequence within Photon’s replay window. An invalid event or processing error can delay later messages until resolved. A cursor of zero starts at the live edge. Pending replies survive restarts and retry up to ten times with stable Photon idempotency keys. The plugin tracks API acceptance, not subsequent carrier delivery. Approval, question and waiting notices retry transient send failures with bounded exponential backoff (up to 6 attempts, 2s to 30s) during session-state polling, reusing stable Photon idempotency keys and avoiding duplicate in-flight sends. Stale notices are cancelled or pruned once answered, expired, ended or detached. Notice retry state is kept in memory only (not persisted across restarts), retries stop after 6 failed attempts or when the turn ends, and `toolUpdates` progress notices remain best effort without retry.
 
-For development, keep Core, Agent and Context in sibling checkouts. Build Core's SDK first. The tests use isolated Windline homes, a local Photon simulator and a fixture inference provider.
+For development, keep Core, Agent and Context in sibling checkouts and build Core's SDK first. The tests use isolated Windline homes, a local Photon simulator and a fixture inference provider. For a direct production dependency install without lifecycle scripts, use `bun install --production --ignore-scripts`.
 
 ```sh
 bun install --frozen-lockfile

@@ -6,7 +6,7 @@
       "name": "@windline/photon",
       "dependencies": {
         "@photon-ai/api": "0.17.0",
-        "@windline/sdk": "0.5.0",
+        "@windline/sdk": "0.5.1",
         "heic-convert": "2.1.0",
       },
       "devDependencies": {
@@ -30,7 +30,7 @@
 
     "@windline/core": ["@windline/core@link:../core", { "bin": { "windline": "./bin/windline.ts" } }],
 
-    "@windline/sdk": ["@windline/sdk@0.5.0", "", {}, "sha512-z3Wz7A7CPSWZC/IdL6VKk3omnQZ7BZQoLn32Z7FmPYFii9l+rF58GiseX6jut/WkRJsTxUo47/0iKVKL6fdNyA=="],
+    "@windline/sdk": ["@windline/sdk@0.5.1", "", {}, "sha512-yTMGW1adE8+M0BpdbhfdgFt+f+a+wKA+u4dj1XQxNaK1C3YpCN3hdmPe+YoXnymiY+3KL3ZLsWAlWhD13yJxrQ=="],
 
     "bun-types": ["bun-types@1.5.0", "", { "dependencies": { "@types/node": "*", "undici-types": "*" } }, "sha512-HRxf3tNMrtEtkN0nxmBQYyMGxXufB67mFDxuDqxjvBsPsl7w1sdegPZbB7m8I57YhK+wMCNQt3yaKI4NFATr6w=="],
 

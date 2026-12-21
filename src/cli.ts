@@ -1,33 +1,5 @@
-import type { PluginRunInvocation } from "@windline/sdk";
+import type { CliDocSpec, PluginCliHost, PluginRunInvocation } from "@windline/sdk";
 import type { Transport } from "./photon";
-
-interface PhotonCliDoc {
-  readonly title: string;
-  readonly command: string;
-  readonly sections: readonly {
-    readonly title: string;
-    readonly commands: readonly {
-      readonly name: string;
-      readonly hint: string;
-      readonly args?: string;
-    }[];
-  }[];
-}
-
-// Structural host interface so photon/src remains compatible with registry @windline/sdk 0.5.0.
-export interface PhotonCliHost {
-  readonly interactive: boolean;
-  readonly ui: { readonly color: boolean; readonly pc: { red(t: string): string } };
-  readonly io: { out(line: string): void; err(line: string): void };
-  parseHelpTopic(args: readonly string[], doc: PhotonCliDoc): string[] | undefined;
-  renderHelp(doc: PhotonCliDoc, topic?: readonly string[]): string | undefined;
-  browseMenu(doc: PhotonCliDoc, initialCommand?: string): Promise<string[] | undefined>;
-  table(headers: readonly string[], rows: readonly (readonly string[])[]): string;
-  emptyHint(message: string, command?: string): string;
-  isCancelled(error: unknown): boolean;
-  printUsageError(message: string, doc?: PhotonCliDoc, topic?: readonly string[]): 2;
-  printError(error: unknown): 1 | 130;
-}
 
 export interface PhotonBindingRow {
   sessionId: string;
@@ -45,7 +17,7 @@ const usage = `Usage
   windline plugin photon recent [--json]
   windline plugin photon bindings [--json]`;
 
-export const photonCliDoc: PhotonCliDoc = {
+export const photonCliDoc: CliDocSpec = {
   title: "Windline Photon",
   command: "windline plugin photon",
   sections: [
@@ -59,18 +31,18 @@ export const photonCliDoc: PhotonCliDoc = {
   ],
 };
 
-function out(cli: PhotonCliHost | undefined, line: string): void {
+function out(cli: PluginCliHost | undefined, line: string): void {
   if (cli) cli.io.out(line);
   else console.log(line);
 }
 
-function err(cli: PhotonCliHost | undefined, line: string): void {
+function err(cli: PluginCliHost | undefined, line: string): void {
   if (cli) cli.io.err(line);
   else console.error(line);
 }
 
 export async function runPhotonCli(invocation: PluginRunInvocation, deps: PhotonCliDeps): Promise<number> {
-  const cli = (invocation as PluginRunInvocation & { cli?: PhotonCliHost }).cli;
+  const cli = invocation.cli;
   let args = [...invocation.args];
 
   const topic = cli

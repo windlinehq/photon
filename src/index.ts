@@ -29,8 +29,6 @@ function error(errorCode: NonNullable<ToolResult["errorCode"]>, text: string): T
   return { isError: true, errorCode, content: [{ type: "text", text }] };
 }
 
-type CliAwarePluginContext = PluginContext & { readonly cliInvocation?: boolean };
-
 export function plugin(transport = (project: string, token: string, signal: AbortSignal) => new Transport(project, token, signal)) {
   let bridge: Bridge | undefined;
   let ctx: PluginContext;
@@ -127,7 +125,7 @@ export function plugin(transport = (project: string, token: string, signal: Abor
         await ctx.scope("context@1").call("addDecorator", decorator);
       const controller = new AbortController();
       bridge = new Bridge(ctx, rules, transport(projectId, key, controller.signal), controller);
-      const cliInvocation = (context as CliAwarePluginContext).cliInvocation;
+      const cliInvocation = context.cliInvocation;
       // Fall back to argv[2] only on older Core hosts that do not set cliInvocation.
       const isCli = cliInvocation ?? process.argv[2] === "plugin";
       if (!isCli) {
