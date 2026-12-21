@@ -6,7 +6,7 @@ The plugin uses `@photon-ai/api` with API date `2026-07-01`. It opens an outboun
 
 ## Install
 
-Use Bun, Windline Core, Windline Agent with sender principal support (introduced in SDK 0.5.0), and an inference provider. Photon itself is pinned to `@windline/sdk` 0.5.1. Install Windline Context for sender and timestamp decorations. Configure a working project or Agent default model first.
+Use Bun, Windline Core, Windline Agent with sender principal support (introduced in SDK 0.5.0), and an inference provider. Photon itself is pinned to `@windline/sdk` 0.6.0. Install Windline Context for sender and timestamp decorations. Configure a working project or Agent default model first.
 
 From the plugin checkout, install a snapshot into your Windline home.
 
