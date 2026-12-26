@@ -9,7 +9,8 @@
   "hooks": ["agent@1:RunEnded", "agent@1:ToolRun", "agent@1:AgentInteraction", "agent@1:SessionDelete"],
   "permissions": [
     "context.decorators.write", "context.entries.write", "secret.plugin.windline-photon.read", "inference.run",
-    "agent.sessions.create", "photon.react", "config.plugins.windline-photon.read"
+    "agent.sessions.create", "photon.react", "config.plugins.windline-photon.read",
+    "config.plugins.windline-photon.write", "secret.plugin.windline-photon.write"
   ],
   "config": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -17,12 +18,13 @@
     "type": "object",
     "additionalProperties": false,
     "properties": {
-      "enabled": { "type": "boolean", "default": false, "description": "Listen to Photon Beta after restart." },
+      "enabled": { "type": "boolean", "default": false, "description": "Listen to Photon Beta after reload.", "x-windline": { "editable": true } },
       "xmlMode": { "title": "XML Mode", "type": "boolean", "default": false, "description": "Teach the model iMessage XML and send iMessage replies as XML after restart." },
-      "projectId": { "type": "string", "pattern": "^pho_prj_[A-Za-z0-9_-]+$", "description": "Photon project ID. Defaults to PHOTON_PROJECT_ID." },
-      "apiKeySecret": { "type": "string", "pattern": "^secret:[^: ]+(:[^: ]+)?$", "description": "secret:ID[:PROVIDER]. Defaults to PHOTON_API_KEY." },
+      "projectId": { "type": "string", "pattern": "^pho_prj_[A-Za-z0-9_-]+$", "description": "Photon project ID. Defaults to PHOTON_PROJECT_ID.", "x-windline": { "editable": true } },
+      "apiKeySecret": { "type": "string", "pattern": "^secret:[^: ]+(:[^: ]+)?$", "description": "secret:ID[:PROVIDER]. Defaults to PHOTON_API_KEY.", "x-windline": { "editable": true } },
       "routes": {
         "type": "array", "default": [],
+        "x-windline": { "editable": true, "control": "json" },
         "items": {
           "type": "object", "additionalProperties": false,
           "anyOf": [{ "required": ["senderId"] }, { "required": ["spaceId"] }],

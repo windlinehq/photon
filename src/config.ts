@@ -40,9 +40,13 @@ export function routes(config: ConfigRecord) {
   return rules;
 }
 
+export function photonProjectId(config: ConfigRecord): string {
+  return String(config.projectId ?? process.env.PHOTON_PROJECT_ID ?? "");
+}
+
 export async function credentials(ctx: PluginContext) {
   const config = ctx.config.get();
-  const projectId = String(config.projectId ?? process.env.PHOTON_PROJECT_ID ?? "");
+  const projectId = photonProjectId(config);
   if (!/^pho_prj_[\w-]+$/.test(projectId)) throw new Error("Set the Photon project ID.");
   let key: unknown = process.env.PHOTON_API_KEY;
   if (config.apiKeySecret) {

@@ -1,5 +1,6 @@
 import type { CliDocSpec, PluginCliHost, PluginRunInvocation } from "@windline/sdk";
 import type { Transport } from "./photon";
+import { setup } from "./setup";
 
 export interface PhotonBindingRow {
   sessionId: string;
@@ -14,6 +15,7 @@ export interface PhotonCliDeps {
 }
 
 const usage = `Usage
+  windline plugin photon setup
   windline plugin photon recent [--json]
   windline plugin photon bindings [--json]`;
 
@@ -21,6 +23,13 @@ export const photonCliDoc: CliDocSpec = {
   title: "Windline Photon",
   command: "windline plugin photon",
   sections: [
+    {
+      title: "Configure",
+      commands: [
+        { name: "setup", hint: "Configure credentials, add routes and enable the listener",
+          tip: "Run in a terminal. Changes apply after a plugin reload or runtime start." },
+      ],
+    },
     {
       title: "Inspect",
       commands: [
@@ -85,6 +94,17 @@ export async function runPhotonCli(invocation: PluginRunInvocation, deps: Photon
     }
 
     const [command, ...rest] = args;
+    if (command === "setup") {
+      if (!cli) {
+        err(cli, "An interactive Windline Core CLI is required for Photon setup.");
+        return 2;
+      }
+      if (rest.length || !cli.interactive) {
+        return cli.printUsageError("Run windline plugin photon setup without arguments in an interactive terminal.",
+          photonCliDoc, ["setup"]);
+      }
+      return await setup(invocation, cli);
+    }
     const json = rest.length === 1 && rest[0] === "--json";
     if ((command !== "recent" && command !== "bindings") || (rest.length !== 0 && !json)) {
       if (cli?.interactive) {

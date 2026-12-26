@@ -224,7 +224,7 @@ test("cliInvocation prevents Photon from subscribing even when argv[2] is not 'p
   await mkdir(fixture, { recursive: true });
   for (const name of ["agent", "context"]) await symlink(resolve(import.meta.dir, "../../" + name), join(plugins, "windline-" + name));
   await writeFile(join(fixture, "windline.json"), JSON.stringify({
-    name: "fixture", entry: "index.js", provides: ["inference@1"], want: ["agent@1"],
+    name: "fixture", entry: "index.js", provides: ["inference@1"], want: ["agent@1", "tools@1"],
   }));
   const inference: InferenceScopeProvider = {
     getCapabilities: () => ({
@@ -335,6 +335,11 @@ routes = [{ spaceId = "${space}", sessionId = "${sessionId}" }]
       expect(JSON.parse(out.at(-1)!)).toEqual([
         { sessionId, userId: "root", spaceId: space, receiverId: receiver },
       ]);
+      expect(await ctx.scopes.call("tools@1", manifest.name, "listTools"))
+        .toEqual([expect.objectContaining({ name: "photon_react" })]);
+      expect(await ctx.scopes.call("tools@1", manifest.name, "getTool", "photon_react"))
+        .toEqual(expect.objectContaining({ name: "photon_react" }));
+      expect(wsStarts).toEqual([]);
       expect(await cliCore.runPlugin(manifest.name, ["recent", "--json"], cli)).toBe(0);
       expect(recentCalls).toBe(1);
       expect(JSON.parse(out.at(-1)!)).toEqual([

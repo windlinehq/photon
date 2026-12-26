@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { chmodSync } from "node:fs";
+import { chmodSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import type { Address } from "./photon";
 
@@ -18,12 +18,17 @@ export interface Delivery extends Binding {
 
 export class Store {
   private db: Database;
-  constructor(dir: string, private project: string) {
+  static openExisting(dir: string, project: string, mode: "read" | "write"): Store | undefined {
+    if (existsSync(join(dir, "photon.sqlite"))) return new Store(dir, project, mode);
+  }
+
+  constructor(dir: string, private project: string, mode: "create" | "read" | "write" = "create") {
     const path = join(dir, "photon.sqlite");
-    this.db = new Database(path, { create: true });
+    this.db = new Database(path, { create: mode === "create", readonly: mode === "read" });
+    this.db.exec("PRAGMA busy_timeout=5000");
+    if (mode !== "create") return;
     chmodSync(path, 0o600);
     this.db.exec(`
-      PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS cursors (project TEXT PRIMARY KEY, seq INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS handled (id TEXT PRIMARY KEY, session TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS handled_session ON handled(session);

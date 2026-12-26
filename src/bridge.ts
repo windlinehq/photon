@@ -48,8 +48,8 @@ export class Bridge {
   private notices = new Set<Promise<void>>();
 
   constructor(private ctx: PluginContext, private rules: Route[], private api: Transport,
-    private controller: AbortController, private xmlMode = false) {
-    this.store = new Store(ctx.dataDir, api.projectId);
+    private controller: AbortController, private xmlMode = false, store?: Store) {
+    this.store = store ?? new Store(ctx.dataDir, api.projectId);
   }
 
   private sender(a: Address, rule: Route) {

@@ -15,9 +15,17 @@ windline plugin install --local "$PWD" --copy
 windline plugin list
 ```
 
-The listener starts disabled. [Create a Photon project and API key](https://photon.codes/docs/beta/get-started/project) with `project:read` and `project:write`. Connect a messaging channel in Photon and send it a test message from your device. Supply `PHOTON_PROJECT_ID` and `PHOTON_API_KEY` in the environment of both the CLI and the Windline runtime. For a service you can instead configure `projectId` and `apiKeySecret = "secret:ID:PROVIDER"` under `[windline-photon]`. Grant the plugin service user `secret.plugin.windline-photon.read` for a plugin-scoped secret. Keep API keys out of TOML.
+The listener starts disabled. [Create a Photon project and API key](https://photon.codes/docs/beta/get-started/project) with `project:read` and `project:write`. Connect a messaging channel in Photon and send it a test message from your device. Open a terminal and run setup.
 
-Find the Photon sender and space IDs and the target Windline project or session.
+```sh
+windline plugin photon setup
+```
+
+Setup accepts an API key through a masked prompt when a writable Windline secret backend is available. It saves a new plugin-scoped secret and writes its reference to TOML. You can also supply an existing `secret:ID:PROVIDER` reference or set `PHOTON_API_KEY` in the environment of both the CLI and the runtime. Setup also recognizes `PHOTON_PROJECT_ID`. With a bound service account, grant `config.plugins.windline-photon.read` and `config.plugins.windline-photon.write` to run setup. Grant `secret.plugin.windline-photon.write` for masked storage and `secret.plugin.windline-photon.read` to use a Photon-scoped secret.
+
+Local Secrets defaults to plaintext SQLite. Run `windline plugin localsecret status` to check its active backend.
+
+Save credentials first if you need to look up IDs. Use the commands below, then run setup again to add routes.
 
 ```sh
 windline plugin photon recent
@@ -27,7 +35,23 @@ windline plugin agent session list --json
 ```
 
 Run `windline plugin photon --help` for CLI usage or `windline plugin photon`
-with no arguments on a TTY for an interactive menu. Both `recent` and `bindings`
+with no arguments on a TTY for an interactive menu. Setup requires a terminal.
+If Core has disabled the plugin, run `windline plugin enable photon` before
+opening the menu. If the runtime is running and the listener was previously
+configured with `enabled = true`, run `windline config set windline-photon enabled false`
+first to keep the listener off until setup is complete.
+
+Each new route requires a verified sender ID. Choose an exact space for group
+chats, subscriptions and existing sessions. The sender-only option matches that
+sender in direct spaces that have no exact routes. Setup adds routes alongside
+saved routes, keeps the existing Photon project and uses untrusted input for new
+routes. Review the route and listener settings before saving. If configuration
+changes during setup, run it again. If the secret backend saved a new key before
+the config save failed, use the reference printed by setup on the next run.
+Follow the displayed principal and permission steps before reloading with
+`windline plugin reload photon` or starting the runtime with `windline runtime`.
+
+Both `recent` and `bindings`
 accept `--json` and print plain JSON when stdout is redirected. `bindings`
 requires `enabled = true` in `[windline-photon]`. CLI invocations skip starting
 the Photon event stream and outbound delivery loop so they do not duplicate a
