@@ -188,10 +188,17 @@ toolUpdates = true
   try {
     expect(f.core.rejected).toEqual([]);
     const before = await f.values();
-    expect(await f.run(["setup"], script(
+    const answers = script(
       "reference", "secret:existing:fixture-secret",
       true, "pho_usr_new", "space", "pho_spc_fixture", false, true,
-    ))).toBe(0);
+    );
+    const text = answers.text;
+    answers.text = async (message, options) => {
+      if (message === "Existing secret reference")
+        expect(options?.validate?.("secret:existing:mistyped-provider")).toContain("provider");
+      return text(message, options);
+    };
+    expect(await f.run(["setup"], answers)).toBe(0);
     expect(await f.values()).toEqual({
       ...before, apiKeySecret: "secret:existing:fixture-secret",
       routes: [...before.routes as readonly ConfigRecord[], {

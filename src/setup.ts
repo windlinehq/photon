@@ -37,8 +37,8 @@ async function chooseKey(cli: PluginCliHost, context: PluginContext, values: Con
     choices.push({ value: "keep", label: "Keep the current credential", hint: values.apiKeySecret ? "Saved secret reference" : "PHOTON_API_KEY" });
   if (providers.length)
     choices.push({ value: "store", label: "Enter an API key", hint: "Masked input, saved to a secret backend" });
-  choices.push({ value: "reference", label: "Use an existing secret reference" },
-    { value: "env", label: "Use PHOTON_API_KEY from the environment",
+  if (installed.length) choices.push({ value: "reference", label: "Use an existing secret reference" });
+  choices.push({ value: "env", label: "Use PHOTON_API_KEY from the environment",
       hint: values.apiKeySecret ? "Replaces the saved reference" : "Set it in the runtime environment" });
   if (!providers.length) cli.io.out(`Masked storage requires a writable secret backend and ${write}.`);
   const choice = await prompts.select("How should Photon get the API key?", choices);
@@ -58,7 +58,9 @@ async function chooseKey(cli: PluginCliHost, context: PluginContext, values: Con
       validate(input) {
         const ref = input.trim();
         if (!referencePattern.test(ref)) return "Enter secret:ID or secret:ID:PROVIDER.";
-        if (installed.length > 1 && ref.split(":").length < 3) return "Specify the backend using secret:ID:PROVIDER.";
+        const provider = ref.split(":")[2];
+        if (provider && !installed.includes(provider)) return "Choose an installed provider: " + installed.join(", ") + ".";
+        if (!provider && installed.length > 1) return "Specify the backend using secret:ID:PROVIDER.";
       },
     })).trim();
     return { kind: "reference", reference };
